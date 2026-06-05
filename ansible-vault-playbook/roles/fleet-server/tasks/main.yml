@@ -1,0 +1,372 @@
+
+---
+# tasks file for fleet-server
+
+- name: Install unzip
+  ansible.builtin.apt:
+    name: unzip
+    state: present
+
+# ─── Install and prepare elastic-agent first ─────────────────
+
+- name: Remove elastic agent package before reinstalling when forcing
+  ansible.builtin.apt:
+     name: elastic-agent
+     state: absent
+     purge: true
+  when: FORCE == 'Yes'
+
+- name: Install elastic-agent
+  ansible.builtin.apt:
+    name: "elastic-agent={{ es.version }}"
+    state: present
+
+- name: Recreate certs directory on Fleet VM
+  file:
+    path: /etc/elastic-agent/certs
+    state: directory
+    mode: '0755'
+    recurse: yes
+
+- name: Verify certs directory exists on Fleet VM
+  stat:
+    path: /etc/elastic-agent/certs
+  register: fleet_certs_dir
+
+- name: Check if Fleet cert exists
+  stat:
+    path: /etc/elastic-agent/certs/fleet-server.crt
+  register: fleet_crt_stat
+
+- name: Check if Stack CA exists
+  stat:
+    path: /etc/elastic-agent/certs/stack_ca.crt
+  register: ca_crt_stat
+
+- name: Check if ES CA exists
+  stat:
+    path: /etc/elastic-agent/certs/elasticsearch_ca.crt
+  register: es_ca_crt_stat
+
+# ─── Generate and fetch certificates ─────────────────────────
+
+- name: Create tmp folder for fleet certs on ELK1
+  file:
+    path: /tmp/fleet_certs
+    state: directory
+    mode: '0755'
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists
+
+- name: Remove old fleet cert zip on ELK1
+  ansible.builtin.file:
+    path: /tmp/fleet_certs/fleet_crt.zip
+    state: absent
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists
+
+- name: Generate Fleet Server certificate on ELK1
+  command: >
+    /usr/share/elasticsearch/bin/elasticsearch-certutil cert
+    --name fleet-server
+    --ca-cert /etc/elasticsearch/certs/ca/ca.crt
+    --ca-key /etc/elasticsearch/certs/ca/ca.key
+    --ip {{ hostvars['vm-elk2']['ansible_host'] }}
+    --pem --out /tmp/fleet_certs/fleet_crt.zip
+  delegate_to: vm-elk1
+  become: true
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists
+
+- name: Create local tmp dir for fleet certs
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: fleet-certs
+  register: local_tmp_fleet_certs
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists or not ca_crt_stat.stat.exists or not es_ca_crt_stat.stat.exists
+
+- name: Fetch fleet cert zip to control node
+  fetch:
+    src: /tmp/fleet_certs/fleet_crt.zip
+    dest: "{{ local_tmp_fleet_certs.path }}/fleet_crt.zip"
+    flat: yes
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists
+
+- name: Fetch Stack CA to control node
+  fetch:
+    src: /etc/elasticsearch/certs/ca/ca.crt
+    dest: "{{ local_tmp_fleet_certs.path }}/stack_ca.crt"
+    flat: yes
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not ca_crt_stat.stat.exists
+
+- name: Fetch Elasticsearch CA to control node
+  fetch:
+    src: /etc/elasticsearch/certs/http_ca.crt
+    dest: "{{ local_tmp_fleet_certs.path }}/elasticsearch_ca.crt"
+    flat: yes
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not es_ca_crt_stat.stat.exists
+
+# ─── Install certs on Fleet VM ───────────────────────────────
+
+- name: Ensure certs directory exists before unzip
+  file:
+    path: /etc/elastic-agent/certs
+    state: directory
+    mode: '0755'
+
+- name: Unzip Fleet cert on Fleet VM
+  unarchive:
+    src: "{{ local_tmp_fleet_certs.path }}/fleet_crt.zip"
+    dest: /etc/elastic-agent/certs/
+  when: FORCE == 'Yes' or not fleet_crt_stat.stat.exists
+
+- name: Find extracted Fleet certificate
+  shell: "find /etc/elastic-agent/certs -type f -name '*.crt' ! -name 'stack_ca.crt' ! -name 'elasticsearch_ca.crt' | head -n 1"
+  register: fleet_crt_path
+  changed_when: false
+
+- name: Find extracted Fleet key
+  shell: "find /etc/elastic-agent/certs -type f -name '*.key' | head -n 1"
+  register: fleet_key_path
+  changed_when: false
+
+- name: Copy Fleet certificate to fixed path
+  command: cp "{{ fleet_crt_path.stdout }}" /etc/elastic-agent/certs/fleet-server.crt
+  when: fleet_crt_path.stdout != ""
+
+- name: Copy Fleet key to fixed path
+  command: cp "{{ fleet_key_path.stdout }}" /etc/elastic-agent/certs/fleet-server.key
+  when: fleet_key_path.stdout != ""
+
+- name: Set permissions on Fleet certificate
+  file:
+    path: /etc/elastic-agent/certs/fleet-server.crt
+    mode: '0644'
+    state: file
+
+- name: Set permissions on Fleet key
+  file:
+    path: /etc/elastic-agent/certs/fleet-server.key
+    mode: '0600'
+    state: file
+
+- name: Copy Stack CA to Fleet VM
+  ansible.builtin.copy:
+    src: "{{ local_tmp_fleet_certs.path }}/stack_ca.crt"
+    dest: /etc/elastic-agent/certs/stack_ca.crt
+    mode: '0644'
+    force: true
+  when: FORCE == 'Yes' or not ca_crt_stat.stat.exists
+
+- name: Copy ES CA to Fleet VM
+  ansible.builtin.copy:
+    src: "{{ local_tmp_fleet_certs.path }}/elasticsearch_ca.crt"
+    dest: /etc/elastic-agent/certs/elasticsearch_ca.crt
+    mode: '0644'
+    force: true
+  when: FORCE == 'Yes' or not es_ca_crt_stat.stat.exists
+
+- name: Check Fleet certificate exists
+  stat:
+    path: /etc/elastic-agent/certs/fleet-server.crt
+  register: fleet_fixed_crt
+
+- name: Check Fleet key exists
+  stat:
+    path: /etc/elastic-agent/certs/fleet-server.key
+  register: fleet_fixed_key
+
+- name: Fail if Fleet cert files are missing
+  fail:
+    msg: "Fleet certificate files are missing after elastic-agent install"
+  when: not fleet_fixed_crt.stat.exists or not fleet_fixed_key.stat.exists
+
+# ─── Start agent and enroll Fleet Server ─────────────────────
+
+- name: Stop elastic-agent before forced re enrollement
+  service:
+    name: elastic-agent
+    state: stopped
+  ignore_errors: true
+  when: FORCE == 'Yes'
+
+- name: Enable and start elastic-agent
+  service:
+    name: elastic-agent
+    state: started
+    enabled: yes
+
+- name: Wait for elastic-agent socket
+  ansible.builtin.wait_for:
+    path: /var/lib/elastic-agent/elastic-agent.sock
+    state: present
+    timeout: 120
+
+- name: Check elastic-agent status
+  command: elastic-agent status --output json
+  register: status_agent
+  changed_when: false
+  ignore_errors: true
+  retries: 6
+  delay: 10
+  until: status_agent.rc == 0
+
+- name: Get Fleet Server service token from Kibana on ELK1
+  ansible.builtin.uri:
+    url: "http://{{ hostvars['vm-elk1']['ansible_host'] }}:5601/api/fleet/service-tokens?sys_monitoring=true"
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    method: POST
+    body: '{"name":"fleet-server-token","description":"","namespace":"default","has_fleet_server":"true"}'
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "ansible"
+    status_code: 200
+    body_format: json
+  register: fleet_policy_id
+  retries: 12
+  delay: 12
+  until: fleet_policy_id.status == 200
+  when: >
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2
+
+- name: Wait until Fleet Server policy exists in Kibana
+  ansible.builtin.uri:
+    url: "{{ elastic_urls.kibana }}/api/fleet/agent_policies/fleet-server-policy"
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    method: GET
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "ansible"
+    status_code: 200
+  register: fleet_server_policy
+  retries: 20
+  delay: 15
+  until:
+    - fleet_server_policy.json.item is defined
+  when: >
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2
+
+- name: Wait until Fleet Server integration is attached to the policy
+  ansible.builtin.uri:
+    url: "{{ elastic_urls.kibana }}/api/fleet/package_policies"
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    method: GET
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "ansible"
+    status_code: 200
+  register: fleet_package_policies
+  retries: 20
+  delay: 15
+  until: >
+    (
+      fleet_package_policies.json['items']
+      | selectattr('policy_id', 'equalto', 'fleet-server-policy')
+      | selectattr('package.name', 'equalto', 'fleet_server')
+      | list
+      | length
+    ) > 0
+  when: >
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2
+
+
+- name: Get existing enrollement tokens
+  ansible.builtin.uri:
+     url: "http://{{ hostvars['vm-elk1']['ansible_host'] }}:5601/api/fleet/enrollment_api_keys?perPage=100"
+     method: GET
+     user: "{{ es.username }}"
+     password: "{{ es.password }}"
+     force_basic_auth: true
+     headers:
+       kbn-xsrf: "ansible"
+     status_code: 200
+  register: existing_enroll_tokens
+
+- name: Filter Fleet Server enrollment tokens
+  set_fact:
+    fleet_enroll_tokens_filtered: >-
+      {{
+        existing_enroll_tokens.json.get("items", [])
+        | selectattr("policy_id", "equalto", "fleet-server-policy")
+        | list
+      }}
+
+- debug:
+   var: existing_enroll_tokens.json
+
+
+
+- name: Use existing enrollment token if present
+  set_fact:
+    fleet_enroll_token_value: "{{ fleet_enroll_tokens_filtered[0].api_key }}"
+  when: fleet_enroll_tokens_filtered | length > 0
+
+
+
+- name: Create Fleet Server enrollment token
+  ansible.builtin.uri:
+    url: "http://{{ hostvars['vm-elk1']['ansible_host'] }}:5601/api/fleet/enrollment_api_keys"
+    method: POST
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "ansible"
+    body_format: json
+    body:
+      policy_id: "fleet-server-policy"
+      name: "fleet-server-enroll-token"
+    status_code: 200
+  register: new_enroll_token
+  when: fleet_enroll_tokens_filtered | length == 0
+
+- name: Set final enrollement token value
+  set_fact:
+    fleet_enroll_token_value: "{{ new_enroll_token.json.item.api_key }}"
+  when: fleet_enroll_tokens_filtered | length == 0
+
+
+- name: Enroll Fleet Server
+  command: >
+    elastic-agent enroll
+    --url={{ elastic_urls.fleet_server }}
+    --fleet-server-es={{ elastic_urls.elasticsearch }}
+    --enrollment-token={{ fleet_enroll_token_value }}
+    --fleet-server-service-token={{ fleet_policy_id.json.value }}
+    --fleet-server-policy=fleet-server-policy
+    --fleet-server-cert=/etc/elastic-agent/certs/fleet-server.crt
+    --fleet-server-cert-key=/etc/elastic-agent/certs/fleet-server.key
+    --fleet-server-port=8220
+    --fleet-server-es-ca="/etc/elastic-agent/certs/elasticsearch_ca.crt"
+    --certificate-authorities="/etc/elastic-agent/certs/stack_ca.crt"
+    --force
+  args:
+    stdin: "Y\n"
+  timeout: 300
+  when: >
+    (status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2) and
+    fleet_fixed_crt.stat.exists and
+    fleet_fixed_key.stat.exists
+
+- name: Restart elastic-agent after enrollment
+  service:
+    name: elastic-agent
+    state: restarted
+    enabled: yes
+  when: >
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2

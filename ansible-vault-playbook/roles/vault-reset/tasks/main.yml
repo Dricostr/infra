@@ -1,0 +1,104 @@
+###############################################################
+# ROLE: vault-reset
+# Remet Vault à zéro sur TOUS les nodes du cluster
+# Usage: ansible-playbook site.yml --tags vault-reset
+# ATTENTION: destructif — toutes les données Vault sont perdues
+###############################################################
+
+# ─────────────────────────────────────────
+# STEP 1 — STOP VAULT
+# ─────────────────────────────────────────
+
+- name: Stop Vault service
+  systemd:
+    name: vault
+    state: stopped
+    enabled: no
+  become: yes
+  ignore_errors: yes
+
+- name: Confirm Vault is stopped
+  wait_for:
+    host: "{{ ansible_host }}"
+    port: 8200
+    state: stopped
+    timeout: 30
+  delegate_to: localhost
+  ignore_errors: yes
+
+# ─────────────────────────────────────────
+# STEP 2 — WIPE DATA + CREDENTIALS
+# ─────────────────────────────────────────
+
+- name: Supprimer le répertoire Raft data
+  file:
+    path: /opt/vault/data
+    state: absent
+  become: yes
+
+- name: Recréer répertoire Raft data (vide)
+  file:
+    path: /opt/vault/data
+    state: directory
+    owner: vault
+    group: vault
+    mode: '0750'
+  become: yes
+
+- name: Supprimer vault-init.json sur le leader
+  file:
+    path: /etc/vault.d/vault-init.json
+    state: absent
+  become: yes
+  when: is_vault_leader
+
+- name: Supprimer audit logs
+  file:
+    path: /var/log/vault
+    state: absent
+  become: yes
+
+- name: Recréer répertoire audit log (vide)
+  file:
+    path: /var/log/vault
+    state: directory
+    owner: vault
+    group: vault
+    mode: '0755'
+  become: yes
+
+# ─────────────────────────────────────────
+# STEP 3 — RESTART VAULT (fresh state)
+# ─────────────────────────────────────────
+
+- name: Reload systemd
+  systemd:
+    daemon_reload: yes
+  become: yes
+
+- name: Start Vault service (état vierge)
+  systemd:
+    name: vault
+    state: started
+    enabled: yes
+  become: yes
+
+- name: Wait for Vault port to be ready
+  wait_for:
+    host: "{{ ansible_host }}"
+    port: 8200
+    delay: 5
+    timeout: 60
+  delegate_to: localhost
+
+- name: Reset summary
+  debug:
+    msg:
+      - "========================================"
+      - "  VAULT RESET COMPLETE — {{ vault_node_id }}"
+      - "========================================"
+      - "Raft data    : wiped ✓"
+      - "vault-init   : supprimé ✓"
+      - "Vault status : démarré, non initialisé"
+      - "Prêt pour vault-cluster role ✓"
+      - "========================================"

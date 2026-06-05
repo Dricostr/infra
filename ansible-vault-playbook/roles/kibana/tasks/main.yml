@@ -1,0 +1,5 @@
+---
+# tasks file for kibana
+- import_tasks: kibana-configure.yml
+
+

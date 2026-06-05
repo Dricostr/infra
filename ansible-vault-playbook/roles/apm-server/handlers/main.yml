@@ -1,0 +1,9 @@
+---
+# handlers file for apm-server
+- name: Restart APM server
+  ansible.builtin.service:
+    name: apm-server
+    state: started
+    enabled: true
+
+

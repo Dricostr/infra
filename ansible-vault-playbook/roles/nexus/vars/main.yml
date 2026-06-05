@@ -1,0 +1,6 @@
+---
+# vars file for roles/nexus
+nexus_version: "3.77.2-02"
+nexus_admin_password: "{{ vault_nexus_admin_password}}"
+nexus_deploy_user: "ci-deploy"
+nexus_deploy_password: "{{ vault_nexus_deploy_password }}"

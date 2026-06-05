@@ -1,0 +1,6 @@
+---
+# handlers file for heartbeat
+- name: restart heartbeat
+  ansible.builtin.systemd:
+    name: heartbeat-elastic
+    state: restarted

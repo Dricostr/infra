@@ -1,0 +1,316 @@
+###############################################################
+# ROLE: nexus
+# Installs Nexus OSS, creates maven-releases repo,
+# stores admin credentials in Vault
+###############################################################
+
+# ─────────────────────────────────────────
+# STEP 0 — INSTALL JAVA + NEXUS
+# ─────────────────────────────────────────
+
+
+
+  # Does NOT touch update-alternatives — system default stays Java 21
+
+- name: Create nexus system user
+  user:
+    name: nexus
+    shell: /bin/false
+    system: yes
+    create_home: no
+  become: yes
+
+- name: Create Nexus install dir
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: nexus
+    group: nexus
+    mode: '0750'
+  loop:
+    - /opt/nexus
+    - /opt/sonatype-work
+  become: yes
+
+- name: Download Nexus OSS tarball
+  get_url:
+    url: "https://cdn.download.sonatype.com/repository/downloads-prod-group/3/nexus-{{ nexus_version }}-unix.tar.gz"
+    dest: /tmp/nexus.tar.gz
+    mode: '0644'
+  # pin version in group_vars: nexus_version: "3.68.0-04"
+
+- name: Extract Nexus
+  unarchive:
+    src: /tmp/nexus.tar.gz
+    dest: /opt/nexus
+    remote_src: yes
+    extra_opts: [--strip-components=1]
+    owner: nexus
+    group: nexus
+    creates: /opt/nexus/bin/nexus
+  become: yes
+
+- name: Point sonatype-work at /opt/sonatype-work
+  lineinfile:
+    path: /opt/nexus/bin/nexus.vmoptions
+    regexp: '^-Dkaraf.data='
+    line: '-Dkaraf.data=/opt/sonatype-work/nexus3'
+  become: yes
+
+# ─────────────────────────────────────────
+# STEP 1 — SYSTEMD
+# ─────────────────────────────────────────
+
+- name: Create Nexus systemd service
+  copy:
+    dest: /etc/systemd/system/nexus.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Sonatype Nexus Repository Manager
+      After=network-online.target
+      StartLimitIntervalSec=120
+      StartLimitBurst=3
+
+
+      [Service]
+      Type=simple
+      User=nexus
+      Group=nexus
+      ExecStart=/opt/nexus/bin/nexus run
+      ExecStop=/opt/nexus/bin/nexus stop
+      Restart=on-failure
+      RestartSec=10
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+  become: yes
+
+
+
+- name: Start Nexus
+  systemd:
+    name: nexus
+    daemon_reload: yes
+    enabled: yes
+    state: started
+  become: yes
+
+- name: Wait for Nexus HTTP to be ready
+  wait_for:
+    host: "{{ ansible_host }}"
+    port: 8081
+    delay: 30       # Nexus is slow to start
+    timeout: 300
+  delegate_to: localhost
+
+# ─────────────────────────────────────────
+# STEP 2 — READ DEFAULT admin PASSWORD
+# Only exists on first boot, file is deleted after password change
+# ─────────────────────────────────────────
+
+- name: Test Nexus authentication with Vault-managed password
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/status"
+    method: GET
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    status_code: 200
+  register: nexus_auth_test
+  failed_when: false
+  changed_when: false
+
+# If authentication succeeds, the password has already been changed.
+- name: Set current password to Vault-managed password
+  set_fact:
+    nexus_current_password: "{{ nexus_admin_password }}"
+    nexus_password_already_configured: true
+  when: nexus_auth_test.status == 200
+
+# Only check the initial password file if the Vault password does not work.
+- name: Check if first-boot admin password file exists
+  stat:
+    path: /opt/sonatype-work/nexus3/admin.password
+  register: nexus_admin_pwd_file
+  become: yes
+  when: nexus_auth_test.status != 200
+
+- name: Read first-boot admin password
+  slurp:
+    src: /opt/sonatype-work/nexus3/admin.password
+  register: nexus_default_pwd_raw
+  become: yes
+  when:
+    - nexus_auth_test.status != 200
+    - nexus_admin_pwd_file is defined
+    - nexus_admin_pwd_file.stat.exists
+
+- name: Set current password to first-boot password
+  set_fact:
+    nexus_current_password: "{{ nexus_default_pwd_raw.content | b64decode | trim }}"
+    nexus_password_already_configured: false
+  when:
+    - nexus_auth_test.status != 200
+    - nexus_admin_pwd_file is defined
+    - nexus_admin_pwd_file.stat.exists
+
+- name: Fail if no valid Nexus admin password source is available
+  fail:
+    msg: >
+      Unable to authenticate with nexus_admin_password and the file
+      /opt/sonatype-work/nexus3/admin.password is missing.
+  when:
+    - nexus_auth_test.status != 200
+    - nexus_admin_pwd_file is defined
+    - not nexus_admin_pwd_file.stat.exists
+
+# Change password only during first configuration.
+- name: Change Nexus admin password via REST API
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/security/users/admin/change-password"
+    method: PUT
+    user: admin
+    password: "{{ nexus_current_password }}"
+    force_basic_auth: yes
+    headers:
+      Content-Type: "text/plain"
+    body: "{{ nexus_admin_password }}"
+    status_code: 204
+  when:
+    - nexus_password_already_configured is defined
+    - not nexus_password_already_configured
+
+# After changing the password, use the Vault-managed password for all
+# subsequent REST API calls in this play.
+- name: Set current password to Vault-managed password after change
+  set_fact:
+    nexus_current_password: "{{ nexus_admin_password }}"
+  when:
+    - nexus_password_already_configured is defined
+    - not nexus_password_already_configured
+  
+
+# ─────────────────────────────────────────
+# STEP 4 — CONFIGURE REPOS VIA REST API
+# ─────────────────────────────────────────
+
+- name: Create maven-releases hosted repo
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/repositories/maven/hosted"
+    method: POST
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      name: maven-releases
+      online: true
+      storage:
+        blobStoreName: default
+        strictContentTypeValidation: true
+        writePolicy: ALLOW_ONCE           # immutable releases
+      maven:
+        versionPolicy: RELEASE
+        layoutPolicy: STRICT
+    status_code: [201, 400]              # 400 = already exists
+  
+
+- name: Create maven-snapshots hosted repo
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/repositories/maven/hosted"
+    method: POST
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      name: maven-snapshots
+      online: true
+      storage:
+        blobStoreName: default
+        strictContentTypeValidation: true
+        writePolicy: ALLOW
+      maven:
+        versionPolicy: SNAPSHOT
+        layoutPolicy: STRICT
+    status_code: [201, 400]
+  
+
+# ─────────────────────────────────────────
+# STEP 5 — CREATE DEPLOY USER (CI/CD uses this, not admin)
+# ─────────────────────────────────────────
+- name: Get users list
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/security/users"
+    method: GET
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    return_content: yes
+  register: users_list
+
+- name: Check if user exists
+  set_fact:
+    user_exists: "{{ 'ci-deploy' in users_list.content }}"
+
+
+- name: Create nexus-deploy local user if not exists 
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/security/users"
+    method: POST
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      userId: "{{ nexus_deploy_user }}"
+      firstName: Deploy
+      lastName: Bot
+      emailAddress: deploy@internal
+      password: "{{ nexus_deploy_password }}"
+      status: active
+      roles: ["nx-anonymous"]           # granted repo-specific role below
+    status_code: [200, 400]
+  when: not user_exists
+
+  
+
+- name: Assign nx-deploy role to deploy user
+  uri:
+    url: "http://{{ ansible_host }}:8081/service/rest/v1/security/users/{{ nexus_deploy_user }}"
+    method: PUT
+    user: admin
+    password: "{{ nexus_admin_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      userId: "{{ nexus_deploy_user }}"
+      firstName: Deploy
+      lastName: Bot
+      emailAddress: deploy@internal
+      password: "{{ nexus_deploy_password }}"
+      status: active
+      source: "default"
+      roles: ["nx-anonymous", "nx-admin"]
+    status_code: [200, 204]
+  
+
+# ─────────────────────────────────────────
+# STEP 6 — STORE NEXUS CREDS IN VAULT
+# Runs on Vault leader; Vault address passed via group_vars
+# ─────────────────────────────────────────
+
+- name: Store Nexus admin credentials in Vault
+  command: >
+    vault kv put secret/nexus/admin
+    url="http://{{ ansible_host }}:8081"
+    username="admin"
+    password="{{ nexus_admin_password }}"
+  environment:
+    VAULT_ADDR: "http://{{ vault_leader_ip }}:8200"
+    VAULT_TOKEN: "{{ hostvars[groups['vault_cluster'][0]]['vault_token'] }}"
+  delegate_to: "{{ groups['vault_cluster'][0] }}"
+
+

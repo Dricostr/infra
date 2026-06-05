@@ -1,0 +1,38 @@
+---
+# tasks file for nginx
+
+- name: Install nginx
+  ansible.builtin.apt:
+    name: nginx
+    state: present
+
+- name: Remove default nginx config
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/sites-available/default
+    - /etc/nginx/sites-enabled/default
+
+- name: Apply nginx config for Kibana reverse proxy
+  template:
+    src: templates/elastic.conf.j2
+    dest: /etc/nginx/sites-available/elastic.conf
+    mode: 0644
+  register: nginx_conf
+
+- name: Enable elastic site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/elastic.conf
+    dest: /etc/nginx/sites-enabled/elastic.conf
+    state: link
+  become: yes
+
+- name: Restart nginx if config changed
+  systemd:
+    name: nginx
+    daemon_reload: true
+    state: restarted
+    enabled: yes
+  become: yes
+  when: nginx_conf is changed

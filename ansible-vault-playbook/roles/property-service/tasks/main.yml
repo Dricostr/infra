@@ -1,0 +1,167 @@
+---
+# tasks file for property-service
+###############################################################
+# ROLE: property-service
+# Runs on VM2
+# - Downloads JAR from GitHub Actions
+# - Creates systemd service with Vault AppRole credentials
+# - Spring Cloud Vault reads secrets automatically on startup
+###############################################################
+
+
+# ─────────────────────────────────────────
+# DOWNLOAD JAR FROM GITHUB ACTIONS
+# ─────────────────────────────────────────
+
+- name: Get property-service snapshot metadata from Nexus
+  uri:  
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id }}/replace('.','/') }}\
+          {{ property_artifact_id }}/maven-metadata.xml"
+    method: GET
+    url_username: "{{ nexus_deploy_user }}"
+    url_password: "{{ nexus_deploy_password }}"
+    return_content: yes
+    status_code: 200
+  register: maven_metadata
+  delegate_to: localhost
+
+
+- name: Parse latest snapshot version
+  set_fact:
+    snapshot_version: "{{ maven_metadata.content \
+     | regex_search('<version>([^<]+)</version>', '\\1') \
+     | first }}"
+
+- name: Get snapshot build metadata 
+  uri: 
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id | replace('.','/') }}/\
+          {{ property_artifact_id }}/\
+          {{ snapshot_version }}/maven-metadata.xml"
+    method: GET
+    url_username: "{{nexus_deploy_user}}"
+    url_password: "{{ nexus_deploy_password }}"
+    return_content: yes
+    status_code: 200
+    register: snapshot_metadata
+    delegate_to: localhost
+    no_log: true
+
+- name: Parse exact snapshot JAR value
+  set_fact: 
+     snapshot_value: "{{ snapshot_metadata.content \
+      | regex_search('<extension>jar</extension>\\s*<value>([^<]+) </value>', '\\1') \
+      | first }}"
+
+- name: Build exact JAR filename
+  set_fact: 
+    snapshot_jar: "{{ property_artifact_id }}-{{snapshot_value}}.jar"
+
+
+
+- name: Ensure deploy directory exists
+  file: 
+    path: "{{ jar_dest_dir }}"
+    state: directory
+    owner: "{{ jar_user }}"
+    group: "{{ jar_user }}"
+    mode: '0755'
+  become: yes
+
+
+- name: Pull booking-service JAR from Nexus
+  get_url:
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id | replace('.', '/') }}/\
+          {{ property_artifact_id }}/\
+          {{ snapshot_version }}/{{ snapshot_jar }}"
+    dest: "{{ jar_dest_dir }}/property-service.jar"
+    url_username: "{{ nexus_deploy_username }}"
+    url_password: "{{ nexus_deploy_password }}"
+    force: yes
+    mode: '0644'
+    owner: "{{ jar_user }}"
+    group: "{{ jar_user }}"
+  become: yes
+
+- name: Download Elastic APM Java agent
+  get_url: 
+    url: "https://repo1.maven.org/maven2/co/elastic/apm/elastic-apm-agent/1.48.1/elastic-apm-agent-1.48.1.jar"
+    dest: "{{ jar_dest_dir }}/elastic-apm-agent.jar"
+    mode: '0644'
+  become: yes
+# ─────────────────────────────────────────
+# CREATE SYSTEMD SERVICE
+# Vault credentials injected as environment variables
+# Spring Cloud Vault reads them automatically
+# ─────────────────────────────────────────
+
+- name: Create systemd service for property-service
+  copy:
+    dest: /etc/systemd/system/property-service.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Immobilier Property Service
+      After=network.target
+
+      [Service]
+      User={{ jar_user }}
+      WorkingDirectory={{ jar_dest_dir }}
+
+      # Vault connection — Spring Cloud Vault reads these automatically
+      Environment="VAULT_ADDR=http://{{ vault_leader_ip }}:8200"
+      Environment="SPRING_PROFILES_ACTIVE={{ spring_profile }}"
+      Environment="VAULT_ROLE_ID={{ hostvars['vm-vault']['property_role_id'] }}"
+      Environment="VAULT_SECRET_ID={{ hostvars['vm-vault']['property_secret_id'] }}"
+      Environment="SPRING_CLOUD_VAULT_URI={{ vault_addr }}"
+      Environment="SPRING_CLOUD_VAULT_AUTHENTICATION=APPROLE"
+      Environment="SPRING_CLOUD_VAULT_APP_ROLE_ROLE_ID={{ hostvars[groups['vault_cluster'][0]]['property_role_id'] }}"
+      Environment="SPRING_CLOUD_VAULT_APP_ROLE_SECRET_ID={{ hostvars[groups['vault_cluster'][0]]['property_secret_id'] }}"
+
+      ExecStart=/usr/bin/java \
+        -javaagent:{{ jar_dest_dir }}/elastic-apm-agent.jar \
+        -Delastic.apm.service_name=property-service \
+        -Delastic.apm.server_url=http://{{ hostvars['vm-elk2']['ansible_host'] }}:8200 \
+        -Delastic.apm.environment={{ spring_profile }} \
+        -Delastic.apm.application_packages=com.immobilier \
+        -Delastic.apm.secret_token = \
+        -Dserver.port={{ property_port }} \
+        -jar {{ jar_dest_dir }}/property-service.jar
+
+      SuccessExitStatus=143
+      Restart=always
+      RestartSec=15
+
+      [Install]
+      WantedBy=multi-user.target
+  become: yes
+
+- name: Reload systemd and restart property-service
+  systemd:
+    name: property-service
+    daemon_reload: yes
+    enabled: yes
+    state: restarted
+  become: yes
+
+# ─────────────────────────────────────────
+# HEALTH CHECK
+# ─────────────────────────────────────────
+
+- name: Wait for property-service to be ready
+  uri:
+    url: "http://{{ ansible_host }}:{{ property_port }}/api/properties"
+    method: GET
+    status_code: 200
+  register: health
+  retries: 10
+  delay: 15
+  until: health.status == 200
+  ignore_errors: yes
+  delegate_to: localhost
+
+- name: Property service result
+  debug:
+    msg: "Property Service (VM2): {{ 'RUNNING ✓' if health.status == 200 else 'FAILED ✗ → run: journalctl -u property-service -f' }}"

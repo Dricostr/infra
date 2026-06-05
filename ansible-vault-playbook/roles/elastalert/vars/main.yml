@@ -1,0 +1,6 @@
+---
+# vars file for roles/elasalert
+vault_nodes:
+  node1: "40.66.47.49"
+  node2: "4.233.210.227"
+  node3: "4.251.194.215"

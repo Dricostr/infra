@@ -1,0 +1,1140 @@
+###############################################################
+# ROLE: vault-cluster
+# Unifié — détecte leader vs standby via: is_vault_leader
+# Leader  : vm-vault  (is_vault_leader: true)
+# Standby : vm-vault2, vm-vault3 (is_vault_leader: false)
+###############################################################
+
+# ─────────────────────────────────────────
+# STEP 0 — INSTALL VAULT (tous les nodes)
+# ─────────────────────────────────────────
+
+- name: Install required packages
+  apt:
+    name: [curl, unzip, gnupg, software-properties-common]
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Add HashiCorp GPG key
+  shell: |
+    curl -fsSL https://apt.releases.hashicorp.com/gpg | \
+    gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+  become: yes
+
+- name: Add HashiCorp apt repository
+  apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] \
+           https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main"
+    state: present
+    filename: hashicorp
+  become: yes
+
+- name: Install Vault
+  apt:
+    name: vault
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Create Vault data directory
+  file:
+    path: /opt/vault/data
+    state: directory
+    owner: vault
+    group: vault
+    mode: '0750'
+  become: yes
+
+- name: Create audit log directory
+  file:
+    path: /var/log/vault
+    state: directory
+    owner: vault
+    group: vault
+    mode: '0755'
+  become: yes
+
+# ─────────────────────────────────────────
+# STEP 1 — CONFIG : LEADER
+# ─────────────────────────────────────────
+
+- name: Write vault.hcl — leader node
+  copy:
+    dest: /etc/vault.d/vault.hcl
+    owner: vault
+    group: vault
+    mode: '0640'
+    content: |
+      ui            = true
+      disable_mlock = true
+
+      storage "raft" {
+        path    = "/opt/vault/data"
+        node_id = "{{ vault_node_id }}"
+      }
+
+      listener "tcp" {
+        address     = "0.0.0.0:8200"
+        tls_disable = true
+      }
+
+      api_addr     = "http://{{ ansible_host }}:8200"
+      cluster_addr = "http://{{ ansible_host }}:8201"
+
+      telemetry {
+        prometheus_retention_time = "30s"
+        disable_hostname          = true
+      }
+  become: yes
+  when: is_vault_leader
+
+# ─────────────────────────────────────────
+# STEP 2 — CONFIG : STANDBY
+# ─────────────────────────────────────────
+
+- name: Write vault.hcl — standby node (retry_join vers leader)
+  copy:
+    dest: /etc/vault.d/vault.hcl
+    owner: vault
+    group: vault
+    mode: '0640'
+    content: |
+      ui            = true
+      disable_mlock = true
+
+      storage "raft" {
+        path    = "/opt/vault/data"
+        node_id = "{{ vault_node_id }}"
+
+        retry_join {
+          leader_api_addr = "http://{{ vault_leader_ip }}:8200"
+        }
+      }
+
+      listener "tcp" {
+        address     = "0.0.0.0:8200"
+        tls_disable = true
+      }
+
+      api_addr     = "http://{{ ansible_host }}:8200"
+      cluster_addr = "http://{{ ansible_host }}:8201"
+
+      telemetry {
+        prometheus_retention_time = "30s"
+        disable_hostname          = true
+      }
+  become: yes
+  when: not is_vault_leader
+
+# ─────────────────────────────────────────
+# STEP 3 — SYSTEMD + START (tous les nodes)
+# ─────────────────────────────────────────
+
+- name: Create Vault systemd service
+  copy:
+    dest: /etc/systemd/system/vault.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=HashiCorp Vault
+      Requires=network-online.target
+      After=network-online.target
+      ConditionFileNotEmpty=/etc/vault.d/vault.hcl
+
+      [Service]
+      User=vault
+      Group=vault
+      ProtectSystem=full
+      ProtectHome=read-only
+      PrivateTmp=yes
+      PrivateDevices=yes
+      NoNewPrivileges=yes
+      ExecStart=/usr/bin/vault server -config=/etc/vault.d/vault.hcl
+      ExecReload=/bin/kill --signal HUP $MAINPID
+      KillMode=process
+      KillSignal=SIGINT
+      Restart=on-failure
+      RestartSec=5
+      TimeoutStopSec=30
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+  become: yes
+
+- name: Start Vault service
+  systemd:
+    name: vault
+    daemon_reload: yes
+    enabled: yes
+    state: started
+  become: yes
+
+- name: Wait for Vault port to be ready
+  wait_for:
+    host: "{{ ansible_host }}"
+    port: 8200
+    delay: 5
+    timeout: 60
+  delegate_to: localhost
+
+# ─────────────────────────────────────────
+# STEP 4 — INIT + UNSEAL : LEADER SEULEMENT
+# ─────────────────────────────────────────
+
+- name: Check Vault status (leader)
+  command: vault status -format=json
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  register: vault_status_raw
+  changed_when: false
+  failed_when: vault_status_raw.rc not in [0, 1, 2]
+  when: is_vault_leader
+
+- name: Parse Vault status (leader)
+  set_fact:
+    vault_status: "{{ vault_status_raw.stdout | from_json }}"
+  when: is_vault_leader
+
+# ══════════════════════════════════════════
+# CAS 1 : premier run (pas encore initialisé)
+# ══════════════════════════════════════════
+
+- name: Initialize Vault
+  command: vault operator init -key-shares=1 -key-threshold=1 -format=json
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  register: vault_init_raw
+  when:
+    - is_vault_leader
+    - not vault_status.initialized
+  no_log: true
+
+- name: Extraire unseal_key et root_token en RAM (init frais)
+  set_fact:
+    vault_unseal_key: "{{ (vault_init_raw.stdout | from_json).unseal_keys_b64[0] }}"
+    vault_token:      "{{ (vault_init_raw.stdout | from_json).root_token }}"
+  when:
+    - is_vault_leader
+    - not vault_status.initialized
+  no_log: true
+
+- name: Ecrire vault-init.json en clair dans /tmp (control node)
+  copy:
+     content: "{{ vault_init_raw.stdout }}"
+     dest: /etc/vault.d/vault-init-plain.json
+     mode: '0600'
+  delegate_to: localhost
+  become: yes
+  when:
+     - is_vault_leader
+     - not vault_status.initialized
+  no_log: true
+
+
+
+
+- name: Chiffrer vault-init.json avec ansible-vault (control node)
+  command: >
+    ansible-vault encrypt
+    --vault-password-file {{ vault_password_file }}
+    --encrypt-vault-id default
+    /etc/vault.d/vault-init-plain.json
+    
+  #args:
+   # stdin: "{{ vault_init_raw.stdout }}"
+  register: vault_init_encrypted
+  delegate_to: localhost
+  become: yes
+  when:
+    - is_vault_leader
+    - not vault_status.initialized
+  #no_log: true
+
+- debug:
+     msg: "{{ vault_init_encrypted }}"
+  when: 
+   - is_vault_leader
+   - not vault_status.initialized
+  
+
+
+#- name: Ecrire vault-init.yml chiffré sur le leader
+ # copy:
+    #content: "{{ vault_init_encrypted.stdout }}\n"
+   # dest: /etc/vault.d/vault-init.yml
+   # owner: vault
+  #  group: vault
+  #  mode: '0600'
+ # become: yes
+ # when:
+#    - is_vault_leader
+#    - not vault_status.initialized
+#  no_log: true
+
+- name: Unseal le leader (init frais)
+  command: vault operator unseal {{ vault_unseal_key }}
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  when:
+    - is_vault_leader
+    - not vault_status.initialized
+  no_log: true
+
+- name: Attendre élection Raft leader
+  pause:
+    seconds: 10
+  when:
+    - is_vault_leader
+    - not vault_status.initialized
+
+# ══════════════════════════════════════════
+# CAS 2 : re-run (déjà initialisé)
+# Ordre critique : slurp → decrypt → set_fact → unseal
+# ══════════════════════════════════════════
+
+#- name: Lire vault-init.yml chiffré depuis le leader (re-run)
+#  slurp:
+#    src: /etc/vault.d/vault-init.yml
+#  register: vault_init_file_raw
+##  become: yes
+ ## when:
+  #  - is_vault_leader
+  #  - vault_status.initialized
+ # no_log: true
+
+
+
+
+# Écrire le contenu chiffré dans un fichier tmp sur le control node
+#- name: Écrire vault-init chiffré dans /tmp (control node)
+##  copy:
+ #   content: "{{ vault_init_file_raw.content | b64decode }}"
+ #   dest: /tmp/vault-init-encrypted.yml
+ #   mode: '0600'
+ # delegate_to: localhost
+ # when:
+ #   - is_vault_leader
+ #   - vault_status.initialized
+ 
+
+
+# Déchiffrer le fichier tmp → fichier tmp déchiffré
+#- name: Déchiffrer vault-init.yml (control node)
+#  command: >
+#    ansible-vault decrypt
+#    --vault-id default@{{ vault_password_file }}
+#    --output /tmp/vault-init-plain.json
+#    /tmp/vault-init-encrypted.yml
+##  delegate_to: localhost
+ # when:
+ #   - is_vault_leader
+ #   - vault_status.initialized
+  #no_log: true
+
+- name: Déchiffrer vault-init.yml (control node)
+  command: >
+    ansible-vault decrypt
+    --vault-id default@{{ vault_password_file }}
+    --output /etc/vault.d/new-vault-init-plain.json
+    /etc/vault.d/vault-init-plain.json
+  delegate_to: localhost
+  become: yes
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+
+ #Lire le fichier déchiffré en RAM
+- name: Lire vault-init-plain.json en RAM
+  slurp:
+    src: /etc/vault.d/new-vault-init-plain.json
+  register: vault_init_plain
+  delegate_to: localhost
+  become: yes
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+ # no_log: true
+
+# Supprimer immédiatement les deux fichiers tmp
+
+- debug: 
+   msg: "{{ vault_init_plain.content | b64decode | from_json}}"
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+
+- name: Supprimer fichiers tmp du control node
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/vault.d/new1-vault-init-plain.json
+  delegate_to: localhost
+  become: yes
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+
+  
+
+- debug:
+    msg: "{{ vault_init_plain.content | b64decode | from_json }}"
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+
+  
+- name: Extraire root_token + unseal_key
+  set_fact:
+    vault_token: >-
+      {{ (vault_init_plain.content | b64decode | from_json).root_token }}
+    vault_unseal_key: >-
+      {{ (vault_init_plain.content | b64decode | from_json).unseal_keys_b64[0] }}
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+  
+ # no_log: true
+
+- name: Unseal le leader si sealed (re-run)
+  command: vault operator unseal {{ vault_unseal_key }}
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  when:
+    - is_vault_leader
+    - vault_status.initialized
+    - vault_status.sealed
+  no_log: true
+
+# ─────────────────────────────────────────
+# STEP 5 — UNSEAL STANDBY
+# vault_unseal_key voyage en RAM via hostvars
+# jamais écrit dans /tmp ni sur disque
+# ─────────────────────────────────────────
+
+- name: Lire unseal_key depuis le leader via hostvars (RAM)
+  set_fact:
+    vault_unseal_key: "{{ hostvars[groups['vault_cluster'][0]]['vault_unseal_key'] }}"
+  when: not is_vault_leader
+  no_log: true
+
+- name: Check Vault status (standby)
+  command: vault status -format=json
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  register: standby_status_raw
+  changed_when: false
+  failed_when: standby_status_raw.rc not in [0, 1, 2]
+  when: not is_vault_leader
+
+- name: Parse Vault status (standby)
+  set_fact:
+    standby_status: "{{ standby_status_raw.stdout | from_json }}"
+  when: not is_vault_leader
+
+- name: Unseal standby node
+  command: vault operator unseal {{ vault_unseal_key }}
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  when:
+    - not is_vault_leader
+    - standby_status.sealed
+  no_log: true
+
+- name: Debug unseal key on standby
+  debug:
+    msg: "{{ vault_unseal_key | default('MISSING') }}"
+  when: not is_vault_leader
+
+  
+- name: Join Raft cluster (standby)
+  command: vault operator raft join http://{{ vault_leader_ip }}:8200
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+  register: raft_join
+  failed_when:
+    - raft_join.rc != 0
+    - "'already joined' not in raft_join.stderr"
+  when: not is_vault_leader
+  become: yes
+
+- name: Show join result
+  debug:
+    msg: "{{ vault_node_id }} → Raft join: {{ raft_join.stdout }}"
+  when: not is_vault_leader
+# ─────────────────────────────────────────
+# STEP 6 — SECRETS ENGINE + POLICIES + APPROLE
+# Leader seulement — répliqué automatiquement par Raft
+# ─────────────────────────────────────────
+
+- name: Enable KV v2 at 'secret/'
+  command: vault secrets enable -path=secret kv-v2
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: kv_enable
+  failed_when:
+    - kv_enable.rc != 0
+    - "'path is already in use' not in kv_enable.stderr"
+  changed_when: kv_enable.rc == 0
+  when: is_vault_leader
+
+- name: Check if booking-service exists
+  command: vault kv get -format=json secret/immobilier/booking-service
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: booking_secret_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+
+
+
+- name: Store booking-service secrets (if not present)
+  command: >
+    vault kv put secret/immobilier/booking-service
+    db_url="jdbc:postgresql://{{ vm1_private_ip }}:5432/{{ booking_db_name }}"
+    db_username="{{ db_user }}"
+    db_password="{{ db_password }}"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when:
+    - is_vault_leader
+    - booking_secret_check.rc != 0
+  no_log: true
+
+
+
+- name: Check if agent-service secret  exists
+  command: vault kv get -format=json secret/immobilier/agent-service
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: agent_secret_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+
+- name: Store agent-service secrets
+  command: >
+    vault kv put secret/immobilier/agent-service
+    db_url="jdbc:postgresql://{{ vm1_private_ip }}:5432/{{ agent_db_name }}"
+    db_username="{{ db_user }}"
+    db_password="{{ db_password }}"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - agent_secret_check.rc != 0
+  no_log: true
+
+- name: Enable audit logging (leader seulement — Raft réplique)
+  block:
+    - name: Check audit devices
+      command: vault audit list -format=json
+      environment:
+        VAULT_ADDR: "http://{{ ansible_host }}:8200"
+        VAULT_TOKEN: "{{ vault_token }}"
+      register: audit_list
+      changed_when: false
+
+    - name: Enable file audit
+      command: vault audit enable file file_path=/var/log/vault/audit.log
+      environment:
+        VAULT_ADDR: "http://{{ ansible_host }}:8200"
+        VAULT_TOKEN: "{{ vault_token }}"
+      when: "'file/' not in audit_list.stdout"
+      become: yes
+  when: is_vault_leader
+
+- name: Create policy for booking-service
+  command: vault policy write booking-service -
+  args:
+    stdin: |
+      path "{{ booking_secret_path }}" {
+        capabilities = ["read"]
+      }
+      path "{{ booking_secret_path }}/*" {
+        capabilities = ["read"]
+      }
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: is_vault_leader
+
+- name: Create policy for agent-service
+  command: vault policy write agent-service -
+  args:
+    stdin: |
+      path "{{ agent_secret_path }}" {
+        capabilities = ["read"]
+      }
+      path "{{ agent_secret_path }}/*" {
+        capabilities = ["read"]
+      }
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: is_vault_leader
+
+- name: Enable AppRole auth method
+  command: vault auth enable approle
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: approle_enable
+  failed_when:
+    - approle_enable.rc != 0
+    - "'path is already in use' not in approle_enable.stderr"
+  changed_when: approle_enable.rc == 0
+  when: is_vault_leader
+
+- name: Check if booking-service Approle exists
+  command: vault read -format=json auth/approle/role/{{ booking_role_name }}
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: booking_approle_check
+  failed_when: false
+  changed_when: false      
+  when: is_vault_leader 
+      
+
+
+- name: Create AppRole for booking-service
+  command: >
+    vault write auth/approle/role/{{ booking_role_name }}
+    token_policies="{{ booking_role_name }}"
+    token_ttl=1h
+    token_max_ttl=4h
+    secret_id_ttl=0
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - booking_approle_check.rc != 0
+
+- name: Check if agent-service AppRole exists
+  command: vault read -format=json auth/approle/role/{{ agent_role_name }}
+  environment: 
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: agent_approle_check 
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+- name: Create AppRole for agent-service
+  command: >
+    vault write auth/approle/role/{{ agent_role_name }}
+    token_policies="{{ agent_role_name }}"
+    token_ttl=1h
+    token_max_ttl=4h
+    secret_id_ttl=0
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - agent_approle_check.rc != 0
+
+    
+
+# ─────────────────────────────────────────
+# STEP 7 — READ ROLE IDs / SECRET IDs
+# ─────────────────────────────────────────
+
+- name: Get booking-service role_id
+  command: vault read -format=json auth/approle/role/{{ booking_role_name }}/role-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: booking_role_id_raw
+  changed_when: false
+  when: is_vault_leader
+
+- name: Get booking-service secret_id
+  command: vault write -format=json -f auth/approle/role/{{ booking_role_name }}/secret-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: booking_secret_id_raw
+  when: is_vault_leader
+  no_log: true
+
+- name: Get agent-service role_id
+  command: vault read -format=json auth/approle/role/{{ agent_role_name }}/role-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: agent_role_id_raw
+  changed_when: false
+  when: is_vault_leader
+
+- name: Get agent-service secret_id
+  command: vault write -format=json -f auth/approle/role/{{ agent_role_name }}/secret-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: agent_secret_id_raw
+  when: is_vault_leader
+  no_log: true
+
+- name: Set AppRole credentials as facts
+  set_fact:
+    booking_role_id:   "{{ (booking_role_id_raw.stdout | from_json).data.role_id }}"
+    booking_secret_id: "{{ (booking_secret_id_raw.stdout | from_json).data.secret_id }}"
+    agent_role_id:     "{{ (agent_role_id_raw.stdout | from_json).data.role_id }}"
+    agent_secret_id:   "{{ (agent_secret_id_raw.stdout | from_json).data.secret_id }}"
+  when: is_vault_leader
+  no_log: true
+
+# ─────────────────────────────────────────
+# STEP 8 — SUMMARY
+# ─────────────────────────────────────────
+
+
+# this Last past part concerns generating token for vault integration in kibana
+
+- name: Load existing secrets.yml if exists
+  include_vars:
+    file: vars/secrets.yml
+    name: existing_secrets
+  ignore_errors: yes
+  when: is_vault_leader
+
+- name: Check if metrics token exists
+  set_fact:
+    metrics_token: "{{ existing_secrets.vault_metrics_token | default('') }}"
+    metrics_token_exists: "{{ existing_secrets.vault_metrics_token is defined }}"
+  when: is_vault_leader
+
+- name: Validate existing metrics token
+  command: vault token lookup {{ metrics_token }}
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: token_lookup
+  failed_when: false
+  changed_when: false
+  when:
+    - is_vault_leader
+    - metrics_token_exists | bool
+    - metrics_token != ''
+  no_log: true
+
+- name: Set token validity
+  set_fact:
+    metrics_token_valid: "{{ token_lookup.rc == 0 }}"
+  when:
+    - is_vault_leader
+    - metrics_token_exists | bool
+    - metrics_token != ''
+
+- name: Set token invalid if it did not exist
+  set_fact:
+    metrics_token_valid: false
+  when:
+    - is_vault_leader
+    - not (metrics_token_exists | bool) or metrics_token == ''
+
+- name: Decide if token must be created
+  set_fact:
+    create_metrics_token: "{{ not (metrics_token_valid | bool) }}"
+  when: is_vault_leader
+
+- name: Create policy for metrics scraping
+  command: vault policy write metrics-policy -
+  args:
+    stdin: |
+      path "sys/metrics" {
+        capabilities = ["read"]
+      }
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when:
+    - is_vault_leader
+
+- name: Generate token for metrics scraping
+  command: >
+    vault token create
+    -policy="metrics-policy"
+    -ttl=0
+    -format=json
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: new_metrics_token_raw
+  when:
+    - is_vault_leader
+    - create_metrics_token | bool
+
+- name: Extract metrics token
+  set_fact:
+    new_metrics_token: "{{ (new_metrics_token_raw.stdout | from_json).auth.client_token }}"
+  when:
+    - is_vault_leader
+    - create_metrics_token | bool
+
+- name: Set final metrics token
+  set_fact:
+    final_metrics_token: "{{ new_metrics_token if (create_metrics_token | bool) else metrics_token }}"
+  when: is_vault_leader
+
+- name: Update secrets.yml only if token was created
+  copy:
+    dest: vars/secrets.yml
+    content: >-
+      {{ (existing_secrets | default({}))
+         | combine({'vault_metrics_token': new_metrics_token})
+         | to_nice_yaml }}
+  delegate_to: localhost
+  when:
+    - is_vault_leader
+    - create_metrics_token | bool
+    - new_metrics_token_raw is not skipped
+  no_log: true
+
+
+
+
+
+# ----------------------------------------------------------
+# VAULT DYNAMIC SECRETS - PostgreSQL
+# Add these tasks to your vault-cluster role (leader only)
+# ----------------------------------------------------------
+# ─────────────────────────────────────────────────────────────
+# VAULT DATABASE SECRETS ENGINE — PostgreSQL dynamic credentials
+# Add these tasks to your vault-cluster role after existing
+# AppRole tasks. Leader only — Raft replicates to standbys.
+# ─────────────────────────────────────────────────────────────
+
+# ── Enable database secrets engine ───────────────────────────
+- name: Enable database secrets engine
+  command: vault secrets enable database
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: db_engine_enable
+  failed_when:
+    - db_engine_enable.rc != 0
+    - "'path is already in use' not in db_engine_enable.stderr"
+  changed_when: db_engine_enable.rc == 0
+  when: is_vault_leader
+
+- name: Check if booking-db connection exists
+  command: vault read -format=json database/config/booking-db
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: booking_db_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+
+
+# ── Configure PostgreSQL connection for booking DB ────────────
+- name: Configure Vault database connection — booking DB
+  command: >
+    vault write database/config/booking-db
+    plugin_name=postgresql-database-plugin
+    allowed_roles="cron-role-booking"
+    connection_url="postgresql://{{ '{{username}}' }}:{{ '{{password}}' }}@{{ vm1_private_ip }}:5432/{{ booking_db_name }}?sslmode=disable"
+    username="{{ db_user }}"
+    password="{{ db_password }}"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when:
+    - is_vault_leader
+    - booking_db_check.rc != 0 
+  
+
+- name: Check if agent-db connection exists
+  command: vault read -format=json database/config/agent-db
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: agent_db_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+# ── Configure PostgreSQL connection for agent DB ──────────────
+- name: Configure Vault database connection — agent DB
+  command: >
+    vault write database/config/agent-db
+    plugin_name=postgresql-database-plugin
+    allowed_roles="cron-role-agent"
+    connection_url="postgresql://{{ '{{username}}' }}:{{ '{{password}}' }}@{{ vm1_private_ip }}:5432/{{ agent_db_name }}?sslmode=disable"
+    username="{{ db_user }}"
+    password="{{ db_password }}"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - agent_db_check.rc != 0
+  
+
+# ── Create cron-role for dynamic credentials ──────────────────
+# This role covers both DBs — Vault creates a temp PG user
+# with SELECT/INSERT/DELETE/UPDATE on all tables + cron schema access
+- name: Check if cron-role for bookingDB exist
+  command: vault read -format=json database/roles/cron-role-booking 
+  environment:
+      VAULT_ADDR: "http://{{ ansible_host }}:8200"
+      VAULT_TOKEN: "{{ vault_token }}"
+  register: cron_role_booking_db_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+
+
+- name: Create cron-role for booking DB
+  shell: |
+    vault write database/roles/cron-role-booking \
+      db_name=booking-db \
+      default_ttl="1h" \
+      max_ttl="2h" \
+      creation_statements="CREATE ROLE \"{{ '{{' }}name{{ '}}' }}\" WITH LOGIN PASSWORD '{{ '{{' }}password{{ '}}' }}' VALID UNTIL '{{ '{{' }}expiration{{ '}}' }}'; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"{{ '{{' }}name{{ '}}' }}\"; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO \"{{ '{{' }}name{{ '}}' }}\";" \
+      revocation_statements="REVOKE ALL ON ALL TABLES IN SCHEMA public FROM \"{{ '{{' }}name{{ '}}' }}\"; REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM \"{{ '{{' }}name{{ '}}' }}\"; DROP ROLE IF EXISTS \"{{ '{{' }}name{{ '}}' }}\";"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - cron_role_booking_db_check.rc != 0
+  
+- name: Check if cron-roloe for agentDB exists 
+  command: vault read -format=json database/roles/cron-role-agent
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: cron_role_agent_db_check
+  failed_when: false 
+  changed_when: false
+  when: is_vault_leader
+
+
+- name: Create cron-role for agent DB
+  shell: |
+    vault write database/roles/cron-role-agent \
+      db_name=agent-db \
+      default_ttl="1h" \
+      max_ttl="2h" \
+      creation_statements="CREATE ROLE \"{{ '{{' }}name{{ '}}' }}\" WITH LOGIN PASSWORD '{{ '{{' }}password{{ '}}' }}' VALID UNTIL '{{ '{{' }}expiration{{ '}}' }}'; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"{{ '{{' }}name{{ '}}' }}\"; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO \"{{ '{{' }}name{{ '}}' }}\";" \
+      revocation_statements="REVOKE ALL ON ALL TABLES IN SCHEMA public FROM \"{{ '{{' }}name{{ '}}' }}\"; REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM \"{{ '{{' }}name{{ '}}' }}\"; DROP ROLE IF EXISTS \"{{ '{{' }}name{{ '}}' }}\";"
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+   - is_vault_leader
+   - cron_role_agent_db_check.rc != 0
+# ── Create policy for cron job ────────────────────────────────
+- name: Create policy for cron job dynamic credentials
+  command: vault policy write cron-policy -
+  args:
+    stdin: |
+      # Request dynamic credentials for both DBs
+      path "database/creds/cron-role-booking" {
+        capabilities = ["read"]
+      }
+      path "database/creds/cron-role-agent" {
+        capabilities = ["read"]
+      }
+      # Revoke own leases
+      path "sys/leases/revoke" {
+        capabilities = ["update"]
+      }
+      # Revoke own token
+      path "auth/token/revoke-self" {
+        capabilities = ["update"]
+      }
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: is_vault_leader
+
+
+- name: Check if cron job role exists
+  command: vault read -format=json auth/approle/role/cron-job
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: cron_job_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader
+# ── Create AppRole for cron job ───────────────────────────────
+- name: Create AppRole for cron job
+  command: >
+    vault write auth/approle/role/cron-job
+    token_policies="cron-policy"
+    token_ttl=1h
+    token_max_ttl=2h
+    secret_id_ttl=0
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: 
+    - is_vault_leader
+    - cron_job_check.rc != 0
+
+# ── Read role_id and secret_id ────────────────────────────────
+- name: Get cron-job role_id
+  command: vault read -format=json auth/approle/role/cron-job/role-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: cron_role_id_raw
+  changed_when: false
+  when: is_vault_leader
+
+- name: Get cron-job secret_id
+  command: vault write -format=json -f auth/approle/role/cron-job/secret-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: cron_secret_id_raw
+  when: is_vault_leader
+  
+
+- name: Set cron AppRole credentials as facts
+  set_fact:
+    cron_role_id:   "{{ (cron_role_id_raw.stdout | from_json).data.role_id }}"
+    cron_secret_id: "{{ (cron_secret_id_raw.stdout | from_json).data.secret_id }}"
+  when: is_vault_leader
+  
+
+# ── Write credentials to env file on the DB host ─────────────
+- name: Write cron AppRole env file
+  copy:
+    dest: /etc/vault.d/cron-approle.env
+    owner: root
+    group: root
+    mode: '0600'
+    content: |
+      VAULT_ADDR=http://{{ ansible_host }}:8200
+      VAULT_ROLE_ID={{ cron_role_id }}
+      VAULT_SECRET_ID={{ cron_secret_id }}
+      BOOKING_DB={{ booking_db_name }}
+      AGENT_DB={{ agent_db_name }}
+      DB_HOST={{ vm1_private_ip }}
+      DB_PORT=5432
+  become: yes
+  when: is_vault_leader
+  
+
+# ── Deploy the script ─────────────────────────────────────────
+- name: Deploy vault-pgcron-setup.sh
+  copy:
+    src: ~/scripts/cron_jobs/vault_pgcron.sh
+    dest: /usr/local/bin/vault_pgcronup.sh
+    owner: root
+    group: root
+    mode: '0750'
+  become: yes
+  when: is_vault_leader
+
+
+# ── Nexus policy ────────────────────────────────────────────
+
+- name: Create policy for nexus admin credentials
+  command: vault policy write nexus-admin -
+  args:
+    stdin: |
+      path "secret/data/nexus/admin" {
+        capabilities = ["read"]
+      }
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when: is_vault_leader
+
+- name: Check if github-actions AppRole exists
+  command: vault read -format=json auth/approle/role/github-actions
+  environment:
+     VAULT_ADDR: "http://{{ ansible_host }}:8200"
+     VAULT_TOKEN: "{{ vault_token }}"
+  register: gha_approle_check
+  failed_when: false
+  changed_when: false
+  when: is_vault_leader 
+
+
+- name: Create AppRole for GitHub Actions ( if absent reads nexus/admin)
+  command: >
+    vault write auth/approle/role/github-actions
+    token_policies="nexus-admin"
+    token_ttl=30m
+    token_max_ttl=1h
+    secret_id_ttl=0
+    token_num_uses=10        
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  when:
+    - is_vault_leader
+    - gha_approle_check.rc != 0
+
+- name: Get github-actions role_id
+  command: vault read -format=json auth/approle/role/github-actions/role-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: gha_role_id_raw
+  changed_when: false
+  when: is_vault_leader
+
+- name: Get github-actions secret_id
+  command: vault write -format=json -f auth/approle/role/github-actions/secret-id
+  environment:
+    VAULT_ADDR: "http://{{ ansible_host }}:8200"
+    VAULT_TOKEN: "{{ vault_token }}"
+  register: gha_secret_id_raw
+  when: is_vault_leader
+  no_log: true
+
+- name: Set github-actions AppRole facts
+  set_fact:
+    gha_role_id:   "{{ (gha_role_id_raw.stdout | from_json).data.role_id }}"
+    gha_secret_id: "{{ (gha_secret_id_raw.stdout | from_json).data.secret_id }}"
+  when: is_vault_leader
+  no_log: true
+
+# Store these as GitHub Actions secrets via your bootstrap script
+# or print them here (only acceptable in a locked-down CI bootstrap run):
+- name: Show GHA AppRole IDs (bootstrap only — remove after first run)
+  debug:
+    msg:
+      - "GHA role_id   : {{ gha_role_id }}"
+      - "GHA secret_id : {{ gha_secret_id }}"
+  when: is_vault_leader
+
+
+
+- name: Vault cluster setup — summary
+  debug:
+    msg:
+      - "========================================"
+      - "  VAULT CLUSTER SETUP COMPLETE"
+      - "========================================"
+      - "Node          : {{ vault_node_id }}"
+      - "Role          : {{ 'LEADER' if is_vault_leader else 'STANDBY' }}"
+      - "Vault address : http://{{ ansible_host }}:8200"
+      - "Storage       : Raft HA"
+      - "{{ 'Secrets + AppRoles configurés ✓' if is_vault_leader else 'Raft join + unseal ✓' }}"
+      - "========================================"

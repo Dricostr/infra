@@ -1,0 +1,72 @@
+
+
+- name: Reset Vault - tous les nodes (leader first)
+  hosts: vm-vault
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: vault-reset
+  roles:
+    - vault-reset
+  
+- name: Reset Vault - standby nodes
+  hosts: 
+    - vm-control
+    - vm-elk2
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: vault-reset
+  roles:
+    - vault-reset
+
+  
+- name: Setup Vault leader
+  hosts: 
+    - vm-vault
+    - vm-control
+    - vm-elk2
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: vault-cluster
+  roles: 
+    - vault-cluster
+    
+
+- name: Setup nexus
+  hosts: vm-agent
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: nexus-deploy
+  roles:
+    - nexus
+
+- name: Deploy Booking Service
+  hosts: booking
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: deploy-booking
+  roles:
+    - booking-service
+
+
+#- name: Setup Vault standby nodes
+ # hosts: 
+   #  - vm-control
+  #   - vm-elk2
+ # vars_files:
+  #  - vars/all.yml
+  #  - vars/elk.yml
+ #   - vars/secrets.yml
+ # tags: vault-cluster
+#  roles:
+#    - vault-cluster
+    

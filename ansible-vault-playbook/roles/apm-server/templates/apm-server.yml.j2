@@ -1,0 +1,24 @@
+## APM Server Configuration — Immobilier PFE
+## Managed by Ansible
+
+apm-server:
+  host: "0.0.0.0:8202"
+  rum:
+    enabled: {{ apm.rum.enabled | default('false') }}
+
+output.elasticsearch:
+  hosts: ["{{ elastic_urls.elasticsearch | trim}}"]
+  protocol: "https"
+  username: "{{ es.username }}"
+  password: "{{ es.password }}"
+  ssl.verification_mode: none
+
+monitoring.enabled: true
+monitoring.elasticsearch:
+  protocol: "https"
+  username: "{{ es.username }}"
+  password: "{{ es.password }}"
+  hosts: ["{{ elastic_urls.elasticsearch | trim}}"]
+  ssl.verification_mode: none
+
+logging.to_files: true

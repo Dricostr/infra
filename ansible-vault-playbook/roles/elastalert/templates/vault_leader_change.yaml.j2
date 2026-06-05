@@ -1,0 +1,23 @@
+name: Vault Leader Changed
+type: any
+
+index: logs-hashicorp_vault.audit-*
+
+filter:
+  - term:
+      hashicorp_vault.audit.request.path: "sys/step-down"
+  - term:
+      hashicorp_vault.audit.type: "request"
+
+alert:
+  - command
+
+command:
+  - /usr/local/bin/vault_alert.py
+  - "%(host.name)s"
+  - "%(@timestamp)s"
+
+pipe_match_json: false
+
+realert:
+  minutes: 1

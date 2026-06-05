@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+
+import sys
+import json
+import smtplib
+import requests
+import urllib3
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from datetime import datetime
+
+urllib3.disable_warnings()
+
+# ── Config ────────────────────────────────────────────
+ES_URL    = "{{ elastic_urls.elasticsearch }}"
+ES_USER   = "{{ es.username }}"
+ES_PASS   = "{{ es.password }}"
+SMTP_HOST = "{{ elastalert_smtp_host }}"
+SMTP_PORT = {{ elastalert_smtp_port }}
+SMTP_USER = "{{ elastalert_smtp_user }}"
+SMTP_PASS = "{{ elastalert_smtp_password }}"
+RECIPIENT = "{{ elastalert_email_recipient }}"
+
+NODE_IPS = {
+    "vault-node1":  "{{ vault_nodes.node1 }}",
+    "vault-node2":  "{{ vault_nodes.node2 }}",
+    "vault-node3":  "{{ vault_nodes.node3 }}",
+    "node3":        "{{ vault_nodes.node1 }}",
+    "node4":        "{{ vault_nodes.node3 }}",
+    "vault-server": "{{ vault_nodes.node2 }}",
+}
+
+VAULT_NODES = [
+    ("vault-node1", "{{ vault_nodes.node1 }}"),
+    ("vault-node2", "{{ vault_nodes.node2 }}"),
+    ("vault-node3", "{{ vault_nodes.node3 }}"),
+]
+
+{% raw %}
+LEADER_STATE_FILE = "/tmp/vault_leader_state.json"
+
+# ── Charger l'état précédent ──────────────────────────
+def load_previous_state():
+    try:
+        with open(LEADER_STATE_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {"leader_name": "inconnu", "leader_ip": "inconnu"}
+
+# ── Sauvegarder l'état courant ────────────────────────
+def save_current_state(name, ip):
+    try:
+        with open(LEADER_STATE_FILE, "w") as f:
+            json.dump({
+                "leader_name": name,
+                "leader_ip":   ip,
+                "updated_at":  datetime.utcnow().isoformat()
+            }, f)
+    except Exception as e:
+        print("Erreur save state: " + str(e))
+
+# ── Trouver le vrai leader via API Vault ──────────────
+def get_current_leader():
+    import time
+    time.sleep(5)
+
+    for name, ip in VAULT_NODES:
+        try:
+            response = requests.get(
+                "http://" + ip + ":8200/v1/sys/health",
+                timeout=5,
+                verify=False
+            )
+            if response.status_code == 200:
+                return name, ip
+        except Exception as e:
+            print("Erreur check " + name + " (" + ip + "): " + str(e))
+
+    return "inconnu", "IP inconnue"
+
+# ── Args ──────────────────────────────────────────────
+stepped_down_node = sys.argv[1] if len(sys.argv) > 1 else "inconnu"
+timestamp         = sys.argv[2] if len(sys.argv) > 2 else datetime.utcnow().isoformat()
+stepped_down_ip   = NODE_IPS.get(stepped_down_node, "IP inconnue")
+
+# ── Charger ancien état + trouver nouveau leader ──────
+previous_state     = load_previous_state()
+previous_leader    = previous_state.get("leader_name", "inconnu")
+previous_leader_ip = previous_state.get("leader_ip",   "inconnu")
+
+new_leader_name, new_leader_ip = get_current_leader()
+
+# ── Sauvegarder nouvel état ───────────────────────────
+if new_leader_name != "inconnu":
+    save_current_state(new_leader_name, new_leader_ip)
+
+# ── Log debug ─────────────────────────────────────────
+print("Step-down par  : " + stepped_down_node + " (" + stepped_down_ip + ")")
+print("Ancien leader  : " + previous_leader   + " (" + previous_leader_ip + ")")
+print("Nouveau leader : " + new_leader_name   + " (" + new_leader_ip + ")")
+
+# ── Template HTML ─────────────────────────────────────
+html = """<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #f5f5f5;
+      padding: 32px 16px;
+      color: #1a1a1a;
+    }
+    .wrapper {
+      max-width: 520px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+    }
+    .header {
+      padding: 28px 32px 20px;
+      border-bottom: 1px solid #f0f0f0;
+    }
+    .badge {
+      display: inline-block;
+      background: #fff3cd;
+      color: #92400e;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 20px;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+      margin-bottom: 12px;
+    }
+    .header h1 {
+      font-size: 20px;
+      font-weight: 700;
+      color: #111;
+      line-height: 1.3;
+    }
+    .header p {
+      margin-top: 6px;
+      font-size: 13px;
+      color: #888;
+    }
+    .body { padding: 28px 32px; }
+    .node-row {
+      display: table;
+      width: 100%;
+    }
+    .node-card {
+      display: table-cell;
+      width: 48%;
+      border-radius: 10px;
+      padding: 18px;
+      vertical-align: top;
+    }
+    .node-card.spacer {
+      display: table-cell;
+      width: 4%;
+      vertical-align: middle;
+      text-align: center;
+      font-size: 18px;
+      color: #ccc;
+    }
+    .node-card.down {
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+    }
+    .node-card.up {
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+    }
+    .label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.8px;
+      text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+    .down .label { color: #dc2626; }
+    .up .label   { color: #16a34a; }
+    .icon  { font-size: 20px; margin-bottom: 8px; }
+    .name  { font-size: 16px; font-weight: 700; color: #111; margin-bottom: 4px; }
+    .ip    { font-size: 12px; color: #888; font-family: 'Courier New', monospace; }
+    .divider { height: 1px; background: #f0f0f0; margin: 20px 0; }
+    .meta  { font-size: 12px; color: #aaa; }
+    .meta span { color: #555; font-weight: 500; }
+    .footer {
+      padding: 16px 32px;
+      background: #fafafa;
+      border-top: 1px solid #f0f0f0;
+      font-size: 11px;
+      color: #bbb;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrapper">
+
+    <div class="header">
+      <div class="badge">⚠ Vault HA</div>
+      <h1>Changement de leader</h1>
+      <p>Un nœud a cédé le leadership du cluster.</p>
+    </div>
+
+    <div class="body">
+      <div class="node-row">
+
+        <div class="node-card down">
+          <div class="label">A cédé</div>
+          <div class="icon">↓</div>
+          <div class="name">""" + previous_leader + """</div>
+          <div class="ip">""" + previous_leader_ip + """</div>
+        </div>
+
+        <div class="node-card spacer">→</div>
+
+        <div class="node-card up">
+          <div class="label">Nouveau leader</div>
+          <div class="icon">👑</div>
+          <div class="name">""" + new_leader_name + """</div>
+          <div class="ip">""" + new_leader_ip + """</div>
+        </div>
+
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="meta">
+        Détecté le <span>""" + timestamp + """</span>
+      </div>
+    </div>
+
+    <div class="footer">
+      Vault HA Monitoring • ElastAlert2
+    </div>
+
+  </div>
+</body>
+</html>"""
+
+# ── Envoi email ───────────────────────────────────────
+msg = MIMEMultipart("alternative")
+msg["Subject"] = "[Vault HA] " + previous_leader + " a cede le leadership -> " + new_leader_name
+msg["From"]    = SMTP_USER
+msg["To"]      = RECIPIENT
+msg.attach(MIMEText(html, "html"))
+
+try:
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.send_message(msg)
+    print("Email envoye avec succes")
+except Exception as e:
+    print("Erreur envoi email: " + str(e))
+    sys.exit(1)
+{% endraw %}

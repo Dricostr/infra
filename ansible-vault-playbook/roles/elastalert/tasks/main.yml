@@ -1,0 +1,111 @@
+---
+# tasks file for roles/elasalert
+
+- name: Install python3-pip
+  apt:
+    name: python3-pip
+    state: present
+    update_cache: yes
+  
+- name: Install ElasticAlert2
+  pip:
+    name: elastalert2 
+    state: present
+    extra_args: "--break-system-packages"
+
+
+- name: Create ElastAlert directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - /etc/elastalert
+    - /etc/elastalert/rules
+    - /var/log/elastalert
+
+- name: Deploy ElasAlert config
+  template: 
+    src: config.yaml.j2
+    dest: /etc/elastalert/config.yaml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart elastalert
+
+- name: Deploy SMTP auth file
+  template:
+    src: smtp_auth.yaml.j2
+    dest: /etc/elastalert/smtp_auth.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  notify: restart elasalert
+
+- name: Deploy leader change rule 
+  template:
+    src: vault_leader_change.yaml.j2
+    dest: /etc/elastalert/rules/vault_leader_change.yaml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart elastalert
+
+- name: Deploy Vault Leader Down rule
+  template:
+    src: vault_leader_down.yaml.j2
+    dest: /etc/elastalert/rules/vault_leader_down.yaml
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart elastalert
+
+- name: Deploy vault alert script
+  template:
+    src: vault_alert.py.j2
+    dest: /usr/local/bin/vault_alert.py
+    owner: root
+    group: root
+    mode: '0755'
+  notify: restart elastalert
+
+- name: Install requests library for alert script
+  pip:
+    name: requests
+    state: present
+    extra_args: "--break-system-packages"
+
+
+- name: Create ElasAlert index in Elasticsearch
+  command: >
+     elasalert-create-index
+     --host localhost
+     --port {{ es.conf.port }}
+     --username {{ es.username }}
+     --password {{ es.password }}
+     --ssl
+     --no-verify-certs
+     --index elastalert_status
+  register: create_index_result
+  failed_when: false
+  changed_when: "'New index' in create_index_result.stdout"
+
+- name: Deploy ElastAlert systemd service
+  template:
+    src: elastalert.service.j2
+    dest: /etc/systemd/system/elastalert.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify:
+    - reload systemd
+    - restart elastalert
+
+- name: Enable and start ElastAlert
+  systemd:
+    name: elastalert
+    enabled: true
+    state: started
+    daemon_reload: true

@@ -1,0 +1,7 @@
+---
+# handlers file for postgres
+- name: restart postgresql
+  systemd:
+    name: postgresql
+    state: restarted
+  become: yes

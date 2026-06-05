@@ -1,0 +1,142 @@
+---
+# ─── Install Heartbeat ────────────────────────────────────────
+
+- name: Install apt-transport-https
+  ansible.builtin.apt:
+    name: apt-transport-https
+    state: present
+    update_cache: yes
+
+- name: Add Elastic GPG key
+  ansible.builtin.apt_key:
+    url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+    keyring: /usr/share/keyrings/elasticsearch-keyring.gpg
+    state: present
+
+- name: Add Elastic 8.x apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/elasticsearch-keyring.gpg] https://artifacts.elastic.co/packages/8.x/apt stable main"
+    filename: elastic-8.x
+    state: present
+
+- name: Remove heartbeat-elastic before reinstall when forcing
+  ansible.builtin.apt:
+    name: heartbeat-elastic
+    state: absent
+    purge: true
+  when: FORCE == 'Yes'
+
+- name: Install heartbeat-elastic
+  ansible.builtin.apt:
+    name: "heartbeat-elastic={{ es.version }}"
+    state: present
+    update_cache: yes
+
+# ─── Certificates ─────────────────────────────────────────────
+
+- name: Create heartbeat certs directory
+  ansible.builtin.file:
+    path: /etc/heartbeat/certs
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Check if ES CA cert already exists
+  ansible.builtin.stat:
+    path: /etc/heartbeat/certs/elasticsearch_ca.crt
+  register: hb_es_ca_stat
+
+# Copy cert to a driss-readable tmp path on ELK1 first (as root)
+- name: Copy ES CA to tmp readable location on ELK1
+  ansible.builtin.copy:
+    src: /etc/elasticsearch/certs/http_ca.crt
+    dest: /tmp/elasticsearch_ca.crt
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: '0644'
+    remote_src: yes
+  delegate_to: vm-elk1
+  become: true
+  when: FORCE == 'Yes' or not hb_es_ca_stat.stat.exists
+
+# Now fetch it as driss — no permission issue
+- name: Fetch Elasticsearch CA from ELK1 to control node
+  ansible.builtin.fetch:
+    src: /tmp/elasticsearch_ca.crt
+    dest: /tmp/elasticsearch_ca.crt
+    flat: yes
+  delegate_to: vm-elk1
+  become: false
+  when: FORCE == 'Yes' or not hb_es_ca_stat.stat.exists
+
+# Clean up tmp file on ELK1
+- name: Remove tmp ES CA from ELK1
+  ansible.builtin.file:
+    path: /tmp/elasticsearch_ca.crt
+    state: absent
+  delegate_to: vm-elk1
+  become: true
+  when: FORCE == 'Yes' or not hb_es_ca_stat.stat.exists
+
+# Copy from control node local tmp to heartbeat certs dir
+- name: Copy Elasticsearch CA to heartbeat certs dir
+  ansible.builtin.copy:
+    src: /tmp/elasticsearch_ca.crt
+    dest: /etc/heartbeat/certs/elasticsearch_ca.crt
+    owner: root
+    group: root
+    mode: '0644'
+    force: true
+  become: true
+  when: FORCE == 'Yes' or not hb_es_ca_stat.stat.exists
+  notify: restart heartbeat
+
+- name: Verify ES CA cert exists
+  ansible.builtin.stat:
+    path: /etc/heartbeat/certs/elasticsearch_ca.crt
+  register: hb_ca_verify
+
+- name: Fail if ES CA cert is missing
+  ansible.builtin.fail:
+    msg: "Elasticsearch CA cert is missing at /etc/heartbeat/certs/elasticsearch_ca.crt"
+  when: not hb_ca_verify.stat.exists
+
+# ─── Configure Heartbeat ──────────────────────────────────────
+
+- name: Deploy heartbeat.yml from template
+  ansible.builtin.template:
+    src: heartbeat.yml.j2
+    dest: /etc/heartbeat/heartbeat.yml
+    owner: root
+    group: root
+    mode: '0640'
+    validate: "heartbeat test config -c %s"
+  notify: restart heartbeat
+
+# ─── Index Setup ──────────────────────────────────────────────
+
+- name: Setup Elasticsearch index templates
+  ansible.builtin.command: >
+    heartbeat setup --index-management
+    -E output.elasticsearch.hosts=["{{ elastic_urls.elasticsearch }}"]
+    -E output.elasticsearch.username={{ es.username }}
+    -E output.elasticsearch.password={{ es.password }}
+    -E output.elasticsearch.ssl.certificate_authorities=/etc/heartbeat/certs/elasticsearch_ca.crt
+    -E output.elasticsearch.ssl.verification_mode=none
+  register: setup_result
+  changed_when: "'Loaded index template' in setup_result.stdout"
+
+# ─── Service ──────────────────────────────────────────────────
+
+- name: Enable and start heartbeat-elastic
+  ansible.builtin.systemd:
+    name: heartbeat-elastic
+    enabled: true
+    state: started
+
+- name: Verify heartbeat is running
+  ansible.builtin.command: heartbeat test output
+  register: hb_test
+  changed_when: false
+  failed_when: hb_test.rc != 0

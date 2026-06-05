@@ -1,0 +1,148 @@
+###############################################################
+# ROLE: postgres
+# Runs on VM1 (localhost)
+# - Installs PostgreSQL 14
+# - Creates 3 databases (property_db, booking_db, agent_db)
+# - Creates immobilier user with password from Vault secrets
+# - Allows connections from VM2, VM3, VM4
+###############################################################
+
+---
+
+# ─────────────────────────────────────────
+# INSTALL POSTGRESQL
+# ─────────────────────────────────────────
+
+- name: Install PostgreSQL packages
+  apt:
+    name:
+      - postgresql
+      - postgresql-contrib
+      - python3-psycopg2      # needed for Ansible postgresql modules
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Ensure PostgreSQL is started and enabled
+  systemd:
+    name: postgresql
+    state: started
+    enabled: yes
+  become: yes
+
+# ─────────────────────────────────────────
+# CREATE USER AND DATABASES
+# ─────────────────────────────────────────
+
+- name: Create immobilier database user
+  postgresql_user:
+    name: "{{ db_user }}"
+    password: "{{ db_password }}"
+    role_attr_flags: CREATEDB,NOSUPERUSER
+    state: present
+  become: yes
+  become_user: postgres
+
+- name: Create property_db
+  postgresql_db:
+    name: "{{ property_db_name }}"
+    owner: "{{ db_user }}"
+    state: present
+  become: yes
+  become_user: postgres
+
+- name: Create booking_db
+  postgresql_db:
+    name: "{{ booking_db_name }}"
+    owner: "{{ db_user }}"
+    state: present
+  become: yes
+  become_user: postgres
+
+- name: Create agent_db
+  postgresql_db:
+    name: "{{ agent_db_name }}"
+    owner: "{{ db_user }}"
+    state: present
+  become: yes
+  become_user: postgres
+
+- name: Grant all privileges on property_db
+  postgresql_privs:
+    db: "{{ property_db_name }}"
+    privs: ALL
+    type: database
+    role: "{{ db_user }}"
+  become: yes
+  become_user: postgres
+
+- name: Grant all privileges on booking_db
+  postgresql_privs:
+    db: "{{ booking_db_name }}"
+    privs: ALL
+    type: database
+    role: "{{ db_user }}"
+  become: yes
+  become_user: postgres
+
+- name: Grant all privileges on agent_db
+  postgresql_privs:
+    db: "{{ agent_db_name }}"
+    privs: ALL
+    type: database
+    role: "{{ db_user }}"
+  become: yes
+  become_user: postgres
+
+# ─────────────────────────────────────────
+# ALLOW REMOTE CONNECTIONS FROM SERVICE VMs
+# ─────────────────────────────────────────
+
+- name: Allow remote connections in postgresql.conf
+  lineinfile:
+    path: /etc/postgresql/{{ postgres_version }}/main/postgresql.conf
+    regexp: "^#?listen_addresses"
+    line: "listen_addresses = '*'"
+    state: present
+  become: yes
+  notify: restart postgresql
+
+#- name: Allow VM2 (property) in pg_hba.conf
+#  postgresql_pg_hba:
+#    dest: /etc/postgresql/{{ postgres_version }}/main/pg_hba.conf
+#    contype: host
+#    databases: "{{ property_db_name }}"
+#    users: "{{ db_user }}"
+#    source: "{{ hostvars['vm-property']['ansible_host'] }}/32"
+#    method: md5
+#    state: present
+#  become: yes
+#  notify: restart postgresql
+
+- name: Allow VM3 (booking) in pg_hba.conf
+  postgresql_pg_hba:
+    dest: /etc/postgresql/{{ postgres_version }}/main/pg_hba.conf
+    contype: host
+    databases: "{{ booking_db_name }}"
+    users: "{{ db_user }}"
+    source: "{{ hostvars['vm-booking']['ansible_host'] }}/32"
+    method: md5
+    state: present
+  become: yes
+  notify: restart postgresql
+
+- name: Allow VM4 (agent) in pg_hba.conf
+  postgresql_pg_hba:
+    dest: /etc/postgresql/{{ postgres_version }}/main/pg_hba.conf
+    contype: host
+    databases: "{{ agent_db_name }}"
+    users: "{{ db_user }}"
+    source: "{{ hostvars['vm-agent']['ansible_host'] }}/32"
+    method: md5
+    state: present
+  become: yes
+  notify: restart postgresql
+
+# ─────────────────────────────────────────
+# HANDLERS
+# ──────────────────────────────────

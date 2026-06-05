@@ -1,0 +1,304 @@
+## Kibana Configuration — Immobilier PFE
+## Managed by Ansible — do not edit manually
+
+server.port: 5601
+server.host: "0.0.0.0"
+server.publicBaseUrl: "{{ kibana.publicBaseUrl }}"
+
+pid.file: /run/kibana/kibana.pid
+elasticsearch.hosts: ["{{ elastic_urls.elasticsearch }}"]
+elasticsearch.ssl.verificationMode: none
+
+
+logging:
+  appenders:
+    file:
+      type: file
+      fileName: /var/log/kibana/kibana.log
+      layout:
+        type: json
+  root:
+    appenders:
+      - default
+      - file
+
+xpack.encryptedSavedObjects.encryptionKey: 53d5bc9f2b41ff84a5487d42b4312973
+xpack.reporting.encryptionKey: 767774ff768a1e9ea96325bde0b9e2f7
+xpack.security.encryptionKey: a45bde120b42b46f2231b56684786b23
+
+# Fleet Server Host — points to VM-ELK2
+xpack.fleet.fleetServerHosts:
+  - id: fleet-server-default-host
+    name: Default Fleet Server Host
+    is_default: true
+    host_urls:
+      - {{ elastic_urls.fleet_server }}
+# Packages to install automatically
+xpack.fleet.packages:
+  - name: fleet_server
+    version: {{ fleet.packages_version.fleet_server | default('latest') }}
+  - name: system
+    version: {{ fleet.packages_version.system | default('latest') }}
+  - name: elastic_agent
+    version: {{ fleet.packages_version.elastic_agent | default('latest') }}
+  - name: kibana
+    version: {{ fleet.packages_version.kibana | default('latest') }}
+  - name: elasticsearch
+    version: {{ fleet.packages_version.elasticsearch | default('latest') }}
+  - name: apm
+    version: {{ fleet.packages_version.apm | default('latest') }}
+  - name: hashicorp_vault
+    version: {{ fleet.packages_version.vault | default('latest') }} 
+{% for package in fleet.packages %}
+  - name: {{ package.name }}
+    version: {{ package.version }}
+{% endfor %}
+
+xpack.fleet.outputs:
+  - id: fleet-default-output
+    name: Default output
+    type: elasticsearch
+    is_default: true
+    is_default_monitoring: true
+    hosts:
+      - {{ elastic_urls.elasticsearch }}
+    config:
+      ssl.verification_mode: none
+
+
+
+# Agent Policies
+xpack.fleet.agentPolicies:
+
+  # ── Fleet Server policy — VM-ELK2 ──────────────────────────
+  - name: Fleet Server policy
+    id: fleet-server-policy
+    is_managed: true
+    namespace: default
+    package_policies:
+      - name: System Agent
+        package:
+          name: system
+      - name: Elastic Integration
+        package:
+          name: elastic_agent
+      - name: Fleet Server
+        package:
+          name: fleet_server
+      - name: vault-integration
+        package:
+          name: hashicorp_vault
+        inputs:
+         - type: logfile
+           enabled: true
+           streams:
+            - data_stream:
+                 dataset: hashicorp_vault.audit
+                 type: logs
+              enabled: true 
+              vars:
+                - name: paths
+                  value:
+                    - "/var/log/vault/audit.log"
+                - name: exclude_files
+                  value:
+                     - '\.gz$'
+         - type: prometheus/metrics
+           enabled: true
+           streams:
+            - data_stream:
+                dataset: hashicorp_vault.metrics
+                type: metrics
+              enabled: true
+              vars: 
+               - name: hosts
+                 value: 
+                  - "http://4.251.194.215:8200/v1/sys/metrics?format=prometheus"
+                    
+               - name: vault_token
+                 value: "{{ vault_metrics_token }}"      
+               - name: period
+                 value: "10s"
+      
+  # ── APM Server policy — VM-ELK2 ────────────────────────────
+  - name: APM Server policy
+    id: apm-server-policy
+    is_managed: true
+    namespace: default
+    package_policies:
+      - name: System Agent
+        package:
+          name: system
+      - name: Elastic Integration
+        package:
+          name: elastic_agent
+      - name: APM
+        package:
+          name: apm
+        inputs:
+          - type: apm
+            enabled: true
+            vars:
+              - name: host
+                value: "4.251.194.215:8200"
+              - name: url
+                value: {{ elastic_urls.apm_server }}
+
+  # ── PostgreSQL policy — VM1 ────────────────────────────────
+  - name: Postgres agent policy
+    id: postgres-agent-policy
+    is_managed: true
+    namespace: default
+    package_policies:
+      - name: System Agent
+        package:
+          name: system
+      - name: Elastic Integration
+        package:
+          name: elastic_agent   
+      - name: vault-integration
+        package:
+          name: hashicorp_vault
+        inputs:
+         - type: logfile
+           enabled: true
+           streams:
+            - data_stream:
+                 dataset: hashicorp_vault.audit
+                 type: logs
+              enabled: true 
+              vars:
+                - name: paths
+                  value:
+                    - "/var/log/vault/audit.log"
+                - name: exclude_files
+                  value:
+                     - '\.gz$'
+         - type: prometheus/metrics
+           enabled: true
+           streams:
+            - data_stream:
+                dataset: hashicorp_vault.metrics
+                type: metrics
+              enabled: true
+              vars: 
+               - name: hosts
+                 value: 
+                  - "http://4.233.210.227:8200/v1/sys/metrics?format=prometheus"
+                    
+               - name: vault_token
+                 value: "{{ vault_root_token }}"      
+               - name: period
+                 value: "10s"
+{% for item in postgres %}
+      - name: {{ item.name }}
+        package:
+          name: postgresql
+        inputs:
+     
+          - type: postgresql/metrics
+            enabled: true
+            vars:
+              - name: hosts
+                value:
+                  - {{ item.hosts }}
+              - name: username
+                value: {{ item.username }}
+              - name: password
+                value: {{ item.password }}
+            streams:
+              - data_stream:
+                  dataset: "postgresql.activity"
+                  type: metrics
+                enabled: true
+                vars:
+                  - name: period
+                    value: "{{ item.period }}"
+              - data_stream:
+                  dataset: "postgresql.database"
+                  type: metrics
+                enabled: true
+                vars:
+                  - name: period
+                    value: "{{ item.period }}"
+              - data_stream:
+                  dataset: "postgresql.bgwriter"
+                  type: metrics
+                enabled: true
+                vars:
+                  - name: period
+                    value: "{{ item.period }}"
+{% endfor %}
+  
+
+  # Dedicated policy for synthetics     
+  # ── Microservices policy — VM2, VM3, VM4 ───────────────────
+  - name: Microservices policy
+    id: microservices-agent-policy
+    is_managed: true
+    namespace: default
+    package_policies:
+      - name: System Agent
+        package:
+          name: system
+      - name: Elastic Integration
+        package:
+          name: elastic_agent
+       
+  # ── Default policy — VM-Vault and others ───────────────────
+{% for policy in fleet.policies %}
+  - name: {{ policy.name }}
+    id: {{ policy.id }}
+    namespace: {{ policy.namespace }}
+    is_managed: {{ policy.is_managed }}
+    is_default: {{ policy.is_default | default('false') }}
+    package_policies:
+      - name: vault-integration
+        package:
+          name: hashicorp_vault
+        inputs:
+         - type: logfile
+           enabled: true
+           streams:
+            - data_stream:
+                 dataset: hashicorp_vault.audit
+                 type: logs
+              enabled: true 
+              vars:
+                - name: paths
+                  value:
+                    - "/var/log/vault/audit.log"
+                - name: exclude_files
+                  value:
+                     - '\.gz$'
+         - type: prometheus/metrics
+           enabled: true
+           streams:
+            - data_stream:
+                dataset: hashicorp_vault.metrics
+                type: metrics
+              enabled: true
+              vars: 
+               - name: hosts
+                 value: 
+                  - "http://40.66.47.49:8200/v1/sys/metrics?format=prometheus"
+                    
+               - name: vault_token
+                 value: "{{ vault_metrics_token }}"      
+               - name: period
+                 value: "10s"
+   
+{% for package_policy in policy.package_policies %}
+      - name: {{ package_policy.name }}
+        package:
+          name: {{ package_policy.package.name }}
+{% endfor %}
+{% endfor %}
+
+
+
+
+
+
+
+

@@ -1,0 +1,22 @@
+---
+# tasks file for apm-server
+- name: Install apm-server package
+  ansible.builtin.apt:
+     name: "apm-server={{ es.version }}"
+     state: present
+     update_cache: true
+  notify:
+    - Restart APM server
+
+- name: Apply APM Server configuration
+  template:
+     src: templates/apm-server.yml.j2
+     dest: /etc/apm-server/apm-server.yml
+     mode: 0644
+  notify:
+    - Restart APM server
+- name: Enable and start apm-server
+  ansible.builtin.service:
+     name: apm-server
+     state: started
+     enabled: true

@@ -1,0 +1,112 @@
+###############################################################
+# IMMOBILIER — Full Inventory
+# 8 VMs total: 2x 4GB (ELK) + 6x 1GB (services + vault)
+# Replace all placeholder IPs with real Azure VM IPs
+###############################################################
+
+all:
+  vars:
+    ansible_user: driss
+    ansible_ssh_pass: "{{ ssh_password }}"
+    ansible_become_pass: "{{ ssh_password }}"
+    ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+
+  children:
+
+    # ── VM1 — Ansible control node + PostgreSQL (1GB) ────────
+    control:
+      hosts:
+        vm-control:
+          ansible_host: 127.0.0.1
+          ansible_connection: local
+
+    # ── VM-Vault — HashiCorp Vault (1GB) ─────────────────────
+    vault_hosts:
+      hosts:
+        vm-vault:
+          ansible_host: 40.66.47.49
+                  # node 3
+    vault_cluster:
+      hosts:
+        vm-vault:
+          ansible_host: 40.66.47.49
+          vault_node_id: "vault-node1"
+          vault_addr: "http://40.66.47.49:8200"
+          is_vault_leader: true
+        vm-control:
+          ansible_host: 4.233.210.227
+          vault_node_id: "vault-node2"
+          vault_addr: "http://4.233.210.227:8200"
+          is_vault_leader: false
+        vm-elk2:
+          ansible_host: 4.251.194.215
+          vault_node_id: "vault-node3"
+          vault_addr: "http://4.251.194.215:8200"
+          is_vault_leader: false
+    microservices:
+      hosts:
+        vm-booking:
+          ansible_host: 20.199.23.29
+        vm-agent:
+          ansible_host: 172.189.57.141
+
+    # ── VM-ELK1 — Elasticsearch + Kibana + Nginx (4GB) ───────
+    elasticsearch_kibana:
+      hosts:
+        vm-elk1:
+          ansible_host: 20.199.43.109        # elasticsearch
+
+    # ── VM-ELK2 — Fleet Server + APM Server (4GB) ────────────
+    apm_fleet:
+      hosts:
+        vm-elk2:
+          ansible_host: 4.251.194.215    # node 4 
+
+    # ── Microservice VMs (1GB each) ───────────────────────────
+   # property:
+    #  hosts:
+     #   vm-property:
+      #    ansible_host: VM2_IP             # ← replace
+
+    booking:
+      hosts:
+        vm-booking:
+          ansible_host: 20.199.23.29         # node 2
+
+    agent_svc:
+      hosts:
+        vm-agent:
+          ansible_host: 172.189.57.141             # node 1
+
+    # ── Groupings ─────────────────────────────────────────────
+
+    # All 3 microservice VMs — used for Java install + deploy
+    services:
+      children:
+      #  property:
+        booking:
+        agent_svc:
+
+    # All VMs that receive Elastic Agent
+    agents:
+      children:
+        control:
+          vars:
+            agent_policy: postgres-agent-policy
+            agent_tags: "immobilier,postgres,control"
+        vault_hosts:
+          vars:
+            agent_policy: default-agent-policy
+            agent_tags: "immobilier,vault,security"
+       # property:
+        #  vars:
+         #   agent_policy: microservices-agent-policy
+          #  agent_tags: "immobilier,spring-boot,property"
+        booking:
+          vars:
+            agent_policy: microservices-agent-policy
+            agent_tags: "immobilier,spring-boot,booking"
+        agent_svc:
+          vars:
+            agent_policy: microservices-agent-policy
+            agent_tags: "immobilier,spring-boot,agent"

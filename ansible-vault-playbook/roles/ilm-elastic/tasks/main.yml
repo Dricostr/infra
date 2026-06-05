@@ -1,0 +1,157 @@
+---
+# tasks file for ilm-elastic
+
+- name: Create APM ILM Policy
+  uri:
+    url: "https://localhost:9200/_ilm/policy/{{ ilm_policy.apm_policy.name }}"
+    method: PUT
+    body:
+      policy:
+        phases:
+          hot:
+            actions:
+              rollover:
+                max_size: "{{ ilm_policy.apm_policy.max_size }}"
+                max_age: "{{ ilm_policy.apm_policy.max_age }}"
+          cold:
+            min_age: "{{ ilm_policy.apm_policy.cold_min_age }}"
+            actions:
+              set_priority:
+                priority: 0
+          delete:
+            min_age: "{{ ilm_policy.apm_policy.delete_min_age }}"
+            actions:
+              delete: {}
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Create Logs ILM Policy
+  uri:
+    url: "https://localhost:9200/_ilm/policy/{{ ilm_policy.logs_policy.name }}"
+    method: PUT
+    body:
+      policy:
+        phases:
+          hot:
+            actions:
+              rollover:
+                max_size: "{{ ilm_policy.logs_policy.max_size }}"
+                max_age: "{{ ilm_policy.logs_policy.max_age }}"
+          delete:
+            min_age: "{{ ilm_policy.logs_policy.delete_min_age }}"
+            actions:
+              delete: {}
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Create Metrics ILM Policy
+  uri:
+    url: "https://localhost:9200/_ilm/policy/{{ ilm_policy.metrics_policy.name }}"
+    method: PUT
+    body:
+      policy:
+        phases:
+          hot:
+            actions:
+              rollover:
+                max_size: "{{ ilm_policy.metrics_policy.max_size }}"
+                max_age: "{{ ilm_policy.metrics_policy.max_age }}"
+          cold:
+            min_age: "{{ ilm_policy.metrics_policy.cold_min_age }}"
+            actions:
+              set_priority:
+                priority: 0
+          delete:
+            min_age: "{{ ilm_policy.metrics_policy.delete_min_age }}"
+            actions:
+              delete: {}
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Create Internal ILM Policy
+  uri:
+    url: "https://localhost:9200/_ilm/policy/{{ ilm_policy.internal_policy.name }}"
+    method: PUT
+    body:
+      policy:
+        phases:
+          hot:
+            actions:
+              rollover:
+                max_size: "{{ ilm_policy.internal_policy.max_size }}"
+                max_age: "{{ ilm_policy.internal_policy.max_age }}"
+          cold:
+            min_age: "{{ ilm_policy.internal_policy.cold_min_age }}"
+            actions:
+              set_priority:
+                priority: 0
+          delete:
+            min_age: "{{ ilm_policy.internal_policy.delete_min_age }}"
+            actions:
+              delete: {}
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Apply APM ILM Policy to APM indices
+  uri:
+    url: "https://localhost:9200/*apm*/_settings"
+    method: PUT
+    body: '{"index.lifecycle.name": "{{ ilm_policy.apm_policy.name }}"}'
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Apply Logs ILM Policy to logs indices
+  uri:
+    url: "https://localhost:9200/*logs-*/_settings"
+    method: PUT
+    body: '{"index.lifecycle.name": "{{ ilm_policy.logs_policy.name }}"}'
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Apply Metrics ILM Policy to metrics indices
+  uri:
+    url: "https://localhost:9200/*metrics-*/_settings"
+    method: PUT
+    body: '{"index.lifecycle.name": "{{ ilm_policy.metrics_policy.name }}"}'
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes
+
+- name: Apply Internal ILM Policy to internal indices
+  uri:
+    url: "https://localhost:9200/.internal*/_settings"
+    method: PUT
+    body: '{"index.lifecycle.name": "{{ ilm_policy.internal_policy.name }}"}'
+    body_format: json
+    status_code: 200
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    validate_certs: no
+    force_basic_auth: yes

@@ -1,0 +1,25 @@
+heartbeat.monitors:
+{% for monitor in heartbeat_monitors %}
+  - type: {{ monitor.type }}
+    id: {{ monitor.id }}
+    name: "{{ monitor.name }}"
+{% if monitor.type == 'http' %}
+    urls: {{ monitor.urls | to_yaml | trim }}
+    check.response.status: {{ monitor.status_codes }}
+{% elif monitor.type == 'tcp' %}
+    hosts: {{ monitor.hosts | to_yaml | trim }}
+{% elif monitor.type == 'icmp' %}
+    hosts: {{ monitor.hosts | to_yaml | trim }}
+{% endif %}
+    schedule: "{{ monitor.schedule }}"
+
+{% endfor %}
+
+output.elasticsearch:
+  hosts: ["{{ elastic_urls.elasticsearch }}"]
+  username: "elastic"
+  password: "{{ es.password }}"
+  ssl:
+    certificate_authorities:
+      - "/etc/heartbeat/certs/elasticsearch_ca.crt"
+    verification_mode: certificate

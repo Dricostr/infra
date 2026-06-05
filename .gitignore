@@ -1,0 +1,5 @@
+secrets.yml
+all.yml
+elk.yml
+vault/
+vault-node/

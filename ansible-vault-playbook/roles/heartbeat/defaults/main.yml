@@ -1,0 +1,24 @@
+---
+# vars file for heartbeat
+heartbeat_monitors:
+  - id: agent-service
+    name: "agent-service-endpoint"
+    type: http
+    urls:
+      - "http://172.189.57.141:8080/actuator/health"
+    schedule: "@every 1m"
+    status_codes: [200]
+
+  - id: booking-service
+    name: "booking-service-endpoint"
+    type: http
+    urls:
+      - "http://20.199.23.29:8080/actuator/health"
+    schedule: "@every 1m"
+    status_codes: [200]
+  - id: vault-ping
+    name: "vault machine icmp ping"
+    type: icmp
+    hosts:
+     - "40.66.47.49:8200"
+    schedule: "@every 1m"

@@ -1,0 +1,71 @@
+---
+# tasks file for haproxy-vault
+# roles/haproxy-vault/tasks/main.yml
+
+- name: Install HAProxy
+  apt:
+    name: haproxy
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Configure HAProxy for Vault HA
+  copy:
+    dest: /etc/haproxy/haproxy.cfg
+    mode: '0644'
+    content: |
+      global
+        log /dev/log local0
+        maxconn 4096
+        daemon
+
+      defaults
+        log     global
+        mode    http
+        option  httplog
+        option  dontlognull
+        timeout connect 5s
+        timeout client  50s
+        timeout server  50s
+        retries 3
+
+      frontend vault_frontend
+        bind *:8202
+        default_backend vault_backend
+
+      backend vault_backend
+        balance roundrobin
+        option httpchk GET /v1/sys/health?standbyok=true&perfstandbyok=true
+        http-check expect rstatus ^(200|473|474)$
+        server vault1 {{ vault_node1_public_ip }}:8200 check inter 5s fall 2 rise 2
+        server vault2 {{ vault_node2_public_ip }}:8200 check inter 5s fall 2 rise 2 backup
+        server vault3 {{ vault_node3_public_ip }}:8200 check inter 5s fall 2 rise 2 backup
+
+      listen stats
+        bind *:9000
+        stats enable
+        stats uri /stats
+        stats refresh 5s
+  become: yes
+
+- name: Enable and restart HAProxy
+  systemd:
+    name: haproxy
+    enabled: yes
+    state: restarted
+  become: yes
+
+- name: Wait for HAProxy to be ready
+  wait_for:
+    host: "{{ ansible_host }}"
+    port: 8202
+    delay: 3
+    timeout: 30
+  delegate_to: localhost
+
+- name: HAProxy setup complete
+  debug:
+    msg:
+      - "HAProxy is running on {{ vault_node2_public_ip }}:8202"
+      - "Stats available at http://{{ vault_node2_public_ip }}:9000/stats"
+      - "Routing to vault1, vault2, vault3"

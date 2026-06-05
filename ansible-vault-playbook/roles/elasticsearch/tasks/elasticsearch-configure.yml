@@ -1,0 +1,84 @@
+---
+
+- name: Install Elasticsearch {{ es.version }}
+  become: true
+  ansible.builtin.apt:
+    name: "elasticsearch={{ es.version }}"
+    state: present
+
+- name: Install unzip
+  become: true
+  ansible.builtin.apt:
+    name: unzip
+    state: present
+
+- name: Create certs directory
+  file:
+    path: /etc/elasticsearch/certs
+    state: directory
+    owner: elasticsearch 
+    group: elasticsearch
+    mode: '0750'
+  become: true
+
+- name: Check if CA zip already exists
+  stat: 
+    path: /etc/elasticsearch/certs/ca.zip
+  register: ca_zip_file
+
+- name: Generate Elastic CA
+  command: >
+    /usr/share/elasticsearch/bin/elasticsearch-certutil ca 
+    --pem --out /etc/elasticsearch/certs/ca.zip --silent
+  become: true
+  become_user: elasticsearch
+  when: not ca_zip_file.stat.exists
+
+- name: Unzip CA
+  unarchive:
+   src: /etc/elasticsearch/certs/ca.zip
+   dest: /etc/elasticsearch/certs/
+   remote_src: yes
+  become: true
+  when: not ca_zip_file.stat.exists
+ 
+- name: Apply Elasticsearch configuration
+  template:
+    src: templates/elasticsearch.yml.j2
+    dest: /etc/elasticsearch/elasticsearch.yml
+    owner: elasticsearch
+    group: elasticsearch
+    mode: '0640'
+  become: true
+- name: Enable and start Elasticsearch
+  service:
+    name: elasticsearch
+    state: started
+    enabled: yes
+  become: true
+
+- name: Wait for Elasticsearch on port 9200
+  ansible.builtin.wait_for:
+    port: 9200
+    delay: 10
+    timeout: 120
+
+- name: Test current elastic password
+  uri:
+    url: https://localhost:9200/_cat/health
+    method: GET
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    force_basic_auth: yes
+    validate_certs: no
+    status_code: [200, 401]
+  register: status_password
+  changed_when: false
+ 
+
+- name: Reset elastic password
+  command: /usr/share/elasticsearch/bin/elasticsearch-reset-password -s -b -f -i -u elastic
+  args:
+    stdin: "{{ es.password }}\n{{ es.password }}\n"
+  become: true
+  when: status_password.status == 401

@@ -1,0 +1,32 @@
+- name: Manage all services
+  hosts: all
+  become: yes
+
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+
+  vars:
+    services:
+      - agent-service
+      - booking-service
+      - property-service
+      - vault
+      - postgresql
+
+  tasks:
+    - name: Stop all services
+      service:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ services }}"
+      failed_when: false
+      tags: stop
+
+    - name: Start all services
+      service:
+        name: "{{ item }}"
+        state: started
+      loop: "{{ services }}"
+      failed_when: false
+      tags: start

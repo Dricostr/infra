@@ -1,0 +1,49 @@
+name: Vault Leader Down
+type: flatline
+
+index: logs-hashicorp_vault.audit-*
+
+threshold: 1
+timeframe:
+  minutes: 3
+
+filter:
+  - term:
+      hashicorp_vault.audit.request.path: "sys/metrics"
+
+alert:
+  - email
+
+email:
+  - "{{ elastalert_email_recipient }}"
+
+smtp_host: {{ elastalert_smtp_host }}
+smtp_port: {{ elastalert_smtp_port }}
+smtp_auth_file: /etc/elastalert/smtp_auth.yaml
+from_addr: "{{ elastalert_smtp_user }}"
+
+alert_subject: "🔴 [Vault HA] Noeud Down — Aucune Activité Détectée"
+alert_text_type: alert_text_only
+alert_text: |
+  ╔══════════════════════════════════════════╗
+  ║        VAULT HA — NOEUD INACTIF          ║
+  ╚══════════════════════════════════════════╝
+
+  Aucune activité Vault détectée depuis 3 minutes.
+  Un ou plusieurs noeuds sont peut-être down.
+
+
+
+  ┌─ ACTIONS REQUISES ───────────────────────
+  │  1. Vérifier le statut du cluster :
+  │     $ vault operator raft list-peers
+  │
+  │  2. Vérifier les noeuds suspects :
+  │     $ sudo systemctl status vault
+  │
+  │  3. Si sealed, unseal le noeud :
+  │     $ vault operator unseal
+  └──────────────────────────────────────────
+
+realert:
+  minutes: 10

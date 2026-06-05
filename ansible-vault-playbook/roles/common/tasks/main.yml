@@ -1,0 +1,46 @@
+###############################################################
+# ROLE: common
+# Runs on VM2, VM3, VM4
+# Installs Java 21 and creates the app user/directory
+###############################################################
+
+---
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+  become: yes
+
+- name: Install Java 21
+  apt:
+    name: "{{ java_package }}"
+    state: present
+  become: yes
+
+- name: Verify Java version
+  command: java -version
+  register: java_check
+  changed_when: false
+
+- name: Show Java version
+  debug:
+    msg: "{{ java_check.stderr }}"
+
+- name: Create immobilier system user
+  user:
+    name: "{{ jar_user }}"
+    system: yes
+    shell: /bin/false
+    home: "{{ jar_dest_dir }}"
+    create_home: yes
+  become: yes
+
+- name: Create app directory
+  file:
+    path: "{{ jar_dest_dir }}"
+    state: directory
+    owner: "{{ jar_user }}"
+    group: "{{ jar_user }}"
+    mode: '0755'
+  become: yes

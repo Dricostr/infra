@@ -1,0 +1,344 @@
+---
+
+- name: Install Kibana {{ es.version }}
+  ansible.builtin.apt:
+    name: "kibana={{ es.version }}"
+    state: present
+  become: true
+
+- name: Copy current kibana.yml to tmp
+  copy:
+    src: /etc/kibana/kibana.yml
+    dest: /etc/kibana/kibana.tmp.yml
+    remote_src: true
+  changed_when: false
+  become: true
+
+- name: Read current kibana.yml content
+  shell: cat /etc/kibana/kibana.yml
+  register: kibana_content_yml
+  changed_when: false
+
+- name: Remove elasticsearch.hosts block from tmp file
+  shell: |
+    sed -i '/elasticsearch.hosts/,$d' /etc/kibana/kibana.tmp.yml
+  args:
+    executable: /bin/bash
+  changed_when: false
+  become: true
+
+- name: Apply Kibana configuration template to tmp file
+  template:
+    src: templates/kibana.yml.j2
+    dest: /etc/kibana/kibana.tmp.yml
+    mode: 0644
+  register: config_status
+  become: true
+
+# ─── Handle policy reset when config changes ────────────────
+- name: Reset managed policies if config changed
+  block:
+    - name: Set is_managed to false before restart
+      replace:
+        path: /etc/kibana/kibana.yml
+        regexp: '^(.*)is_managed: true(.*)$'
+        replace: '    is_managed: false'
+      register: managed_status
+
+    - name: Restart Kibana
+      ansible.builtin.service:
+        name: kibana
+        state: restarted
+        enabled: yes
+
+    - name: Wait for Kibana port 5601
+      ansible.builtin.wait_for:
+        port: 5601
+        delay: 55
+
+    - name: Get all enrolled agents
+      uri:
+        url: "http://localhost:5601/api/fleet/agents"
+        method: GET
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+          accept: application/json
+        force_basic_auth: true
+      register: agents_response
+
+    - name: Set fact for enrolled agent IDs
+      set_fact:
+        enrolled_agents: "{{ agents_response.json.items | json_query('[*].id') | default([]) }}"
+
+    - name: Unenroll all agents
+      uri:
+        url: "http://localhost:5601/api/fleet/agents/bulk_unenroll"
+        method: POST
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+          accept: application/json
+        force_basic_auth: true
+        body_format: json
+        body:
+          revoke: true
+          force: true
+          agents: "{{ enrolled_agents }}"
+      when: FORCE == 'Yes'
+
+    - name: Get all package policies
+      uri:
+        url: "http://localhost:5601/api/fleet/package_policies"
+        method: GET
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+        force_basic_auth: true
+        return_content: yes
+      register: package_policies_response
+      when: managed_status.changed
+
+    - name: Extract package policy IDs
+      set_fact:
+        package_policy_ids: "{{ package_policies_response.json | json_query('items[*].id') }}"
+      when:
+         - managed_status.changed
+         - package_policies_response is defined
+         - package_policies_response.json is defined
+    - name: Delete all package policies
+      uri:
+        url: "http://localhost:5601/api/fleet/package_policies/delete"
+        method: POST
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+        force_basic_auth: true
+        body_format: json
+        body:
+          packagePolicyIds: "{{ package_policy_ids }}"
+          force: true
+      when:
+         - managed_status.changed
+         - package_policy_ids is defined
+         - package_policy_ids | length > 0
+  when: config_status.changed
+
+  ignore_errors: true
+
+# ─── Validate or regenerate Elasticsearch token ─────────────
+- name: Test existing Elasticsearch token
+  block:
+    - name: Extract token from kibana.yml
+      set_fact:
+        elastic_token: "{{ kibana_content_yml.stdout | regex_search('elasticsearch.serviceAccountToken: (.*)','\\1') | first }}"
+      changed_when: false
+
+    - name: Test token validity
+      uri:
+        url: https://localhost:9200/_cluster/health
+        method: GET
+        headers:
+          Authorization: "Bearer {{ elastic_token }}"
+        validate_certs: false
+      register: status_enrolement
+      ignore_errors: true
+      changed_when: false
+
+    - name: Append only Elasticsearch auth block from original file if token is valid
+      shell: |
+             grep -E '^elasticsearch\.(serviceAccountToken|username|password):' /etc/kibana/kibana.yml >> /etc/kibana/kibana.tmp.yml
+      args:
+       executable: /bin/bash
+      when: "'elasticsearch.serviceAccountToken' in kibana_content_yml.stdout and status_enrolement.status != 401"
+      changed_when: false
+      become: true
+  when: kibana_content_yml.stdout.find('elasticsearch.serviceAccountToken:') != -1
+
+- name: Promote tmp file to kibana.yml
+  copy:
+    src: /etc/kibana/kibana.tmp.yml
+    dest: /etc/kibana/kibana.yml
+    remote_src: true
+  become: true
+
+# ─── Enroll Kibana if no valid token ────────────────────────
+- name: Generate and use enrollment token
+  block:
+    - name: Generate Elasticsearch enrollment token for Kibana
+      shell: /usr/share/elasticsearch/bin/elasticsearch-create-enrollment-token -s kibana
+      register: token_response
+      changed_when: false
+
+    - name: Run Kibana enrollment
+      shell: /usr/share/kibana/bin/kibana-setup --enrollment-token {{ token_response.stdout }}
+      args:
+        stdin: "y\n"
+      changed_when: false
+  when: >
+    kibana_content_yml.stdout.find('elasticsearch.serviceAccountToken:') == -1 or
+    (status_enrolement is defined and status_enrolement.status == 401)
+
+- name: Enable and restart Kibana
+  ansible.builtin.service:
+    name: kibana
+    state: restarted
+    enabled: yes
+  become: true
+
+- name: Wait for Kibana port 5601
+  ansible.builtin.wait_for:
+    port: 5601
+    delay: 25
+#Extract agent policies ids to use to create a location
+- name: Wait for Kibana to be fully ready
+  uri:
+    url: "http://localhost:5601/api/status"
+    method: GET
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    force_basic_auth: true
+    status_code: 200
+    headers:
+      kbn-xsrf: "true"
+  register: kibana_status
+  until: >
+    kibana_status.status == 200 and
+    kibana_status.json.status.overall.level == 'available'
+  retries: 40
+  delay: 10
+
+- name: Get Fleet agent policies (Basic Auth)
+  uri:
+    url: "http://localhost:5601/api/fleet/agent_policies"
+    method: GET
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "true"
+    return_content: true
+  register: policies_response
+
+
+
+#this is for
+# ─── Synthetics monitors ────────────────────────────────────
+- name: Set synthetics configuration
+  block:
+    - name: Set is_managed to false for synthetics update
+      replace:
+        path: /etc/kibana/kibana.yml
+        regexp: '^(.*)is_managed: true(.*)$'
+        replace: '    is_managed: false'
+      become: true
+
+    - name: Restart Kibana for synthetics
+      ansible.builtin.service:
+        name: kibana
+        state: restarted
+        enabled: yes
+      become: true
+
+    - name: Wait for Kibana after restart
+      ansible.builtin.wait_for:
+        port: 5601
+        delay: 120
+    - name: Create location {{ item.agent_policy }}
+      uri:
+        url: "http://localhost:5601/api/synthetics/private_locations"
+        method: POST
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+          accept: application/json
+        force_basic_auth: true
+        body_format: json
+        body:
+          label: "{{ item.label }}"
+          agentPolicyId: "postgres-agent-policy"
+      loop: "{{ synthetics.locations }}"
+      ignore_errors: true
+
+    - name: Get existing monitors
+      uri:
+        url: "http://localhost:5601/api/synthetics/monitors"
+        method: GET
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+        force_basic_auth: true
+        status_code: 200
+      register: monitors_response
+      retries: 6
+      delay: 30
+      until: monitors_response.status == 200
+
+    - name: Set monitors list fact
+      set_fact:
+        monitors_list: "{{ monitors_response.json.monitors | default([]) }}"
+
+    - name: Wait for Kibana stable
+      ansible.builtin.wait_for:
+        port: 5601
+        delay: 30
+    - name: Create or update synthetics monitors
+      uri:
+        url: >-
+          {{ 'http://localhost:5601/api/synthetics/monitors'
+             if (monitors_list | selectattr('name', 'equalto', item.name) | list | length == 0)
+             else 'http://localhost:5601/api/synthetics/monitors/' +
+                  (monitors_list | selectattr('name', 'equalto', item.name) | list | first).id }}
+        method: >-
+          {{ 'POST'
+             if (monitors_list | selectattr('name', 'equalto', item.name) | list | length == 0)
+             else 'PUT' }}
+        user: "{{ es.username }}"
+        password: "{{ es.password }}"
+        headers:
+          kbn-xsrf: "true"
+        force_basic_auth: true
+        body_format: json
+        body:
+          type: "http"
+          name: "{{ item.name }}"
+          urls: "{{ item.url }}"
+          locations: "{{ item.locations }}"
+          schedule:
+            number: "{{ item.schedule | default(3) | int }}"
+            unit: m
+          tags: "{{ item.tags }}"
+          timeout: "{{ item.timeout | default(40) }}"
+          enabled: true
+        status_code: [200, 201]
+      loop: "{{ synthetics.actuator_http_ping }}"
+      loop_control:
+        label: "{{ item.name }}"
+      ignore_errors: yes
+  when: kibana.manage_synthetics
+  ignore_errors: true
+
+- name: Restore is_managed to true
+  replace:
+    path: /etc/kibana/kibana.yml
+    regexp: '^(.*)is_managed: false(.*)$'
+    replace: '    is_managed: true'
+  become: true
+
+- name: Final Kibana restart
+  ansible.builtin.service:
+    name: kibana
+    state: restarted
+    enabled: yes
+  become: true
+
+- name: Final wait for Kibana
+  ansible.builtin.wait_for:
+    port: 5601
+    delay: 25

@@ -1,0 +1,171 @@
+---
+# tasks file for booking-service
+###############################################################
+# ROLE: booking-service
+# Runs on VM3
+# Pulls JAR from Nexus, deploys as systemd service
+###############################################################
+
+# ─────────────────────────────────────────
+# STEP 0 — PULL JAR FROM NEXUS
+# ─────────────────────────────────────────
+
+- name: Get booking-service snapshot metadata from Nexus
+  uri:
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id | replace('.', '/') }}/\
+          {{ booking_artifact_id }}/maven-metadata.xml"
+    method: GET
+    url_username: "{{ nexus_deploy_user }}"
+    url_password: "{{ nexus_deploy_password }}"
+    return_content: yes
+    status_code: 200
+  register: maven_metadata
+  delegate_to: localhost
+  no_log: true
+
+- name: Parse latest snapshot version
+  set_fact:
+    snapshot_version: "{{ maven_metadata.content \
+      | regex_search('<version>([^<]+)</version>', '\\1') \
+      | first }}"
+  # → "1.0-SNAPSHOT"
+
+- name: Get snapshot build metadata
+  uri:
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id | replace('.', '/') }}/\
+          {{ booking_artifact_id }}/\
+          {{ snapshot_version }}/maven-metadata.xml"
+    method: GET
+    url_username: "{{ nexus_deploy_user }}"
+    url_password: "{{ nexus_deploy_password }}"
+    return_content: yes
+    status_code: 200
+  register: snapshot_metadata
+  delegate_to: localhost
+  no_log: true
+
+- name: Parse exact snapshot JAR value
+  set_fact:
+    snapshot_value: "{{ snapshot_metadata.content \
+      | regex_search('<extension>jar</extension>\\s*<value>([^<]+)</value>', '\\1') \
+      | first }}"
+  # → "1.0-20260512.081921-1"
+
+- name: Build exact JAR filename
+  set_fact:
+    snapshot_jar: "{{ booking_artifact_id }}-{{ snapshot_value }}.jar"
+  # → "booking-service-1.0-20260512.081921-1.jar"
+
+- name: Ensure deploy directory exists
+  file:
+    path: "{{ jar_dest_dir }}"
+    state: directory
+    owner: "{{ jar_user }}"
+    group: "{{ jar_user }}"
+    mode: '0755'
+  become: yes
+
+- name: Pull booking-service JAR from Nexus
+  get_url:
+    url: "{{ nexus_url }}/repository/maven-snapshots/\
+          {{ maven_group_id | replace('.', '/') }}/\
+          {{ booking_artifact_id }}/\
+          {{ snapshot_version }}/{{ snapshot_jar }}"
+    dest: "{{ jar_dest_dir }}/booking-service.jar"
+    url_username: "{{ nexus_deploy_user }}"
+    url_password: "{{ nexus_deploy_password }}"
+    force: yes
+    mode: '0644'
+    owner: "{{ jar_user }}"
+    group: "{{ jar_user }}"
+  become: yes
+  
+  
+
+# ─────────────────────────────────────────
+# STEP 1 — ELASTIC APM AGENT
+# ─────────────────────────────────────────
+
+- name: Download Elastic APM Java agent
+  get_url:
+    url: "https://repo1.maven.org/maven2/co/elastic/apm/elastic-apm-agent/1.48.1/elastic-apm-agent-1.48.1.jar"
+    dest: "{{ jar_dest_dir }}/elastic-apm-agent.jar"
+    mode: '0644'
+  become: yes
+
+# ─────────────────────────────────────────
+# STEP 2 — SYSTEMD SERVICE
+# ─────────────────────────────────────────
+
+- name: Create systemd service for booking-service
+  copy:
+    dest: /etc/systemd/system/booking-service.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Immobilier Booking Service
+      After=network.target
+
+      [Service]
+      User={{ jar_user }}
+      WorkingDirectory={{ jar_dest_dir }}
+
+      Environment="VAULT_ADDR=http://{{ vault_leader_ip }}:8200"
+      Environment="SPRING_PROFILES_ACTIVE={{ spring_profile }}"
+      Environment="SPRING_CLOUD_VAULT_URI=http://{{ vault_leader_ip }}:8200"
+      Environment="SPRING_CLOUD_VAULT_AUTHENTICATION=APPROLE"
+      Environment="SPRING_CLOUD_VAULT_APP_ROLE_ROLE_ID={{ hostvars[groups['vault_cluster'][0]]['booking_role_id'] }}"
+      Environment="SPRING_CLOUD_VAULT_APP_ROLE_SECRET_ID={{ hostvars[groups['vault_cluster'][0]]['booking_secret_id'] }}"
+
+      ExecStart=/usr/bin/java \
+        -javaagent:{{ jar_dest_dir }}/elastic-apm-agent.jar \
+        -Delastic.apm.service_name=booking-service \
+        -Delastic.apm.server_url=http://{{ hostvars['vm-elk2']['ansible_host'] }}:8200 \
+        -Delastic.apm.environment={{ spring_profile }} \
+        -Delastic.apm.application_packages=com.immobilier \
+        -Delastic.apm.secret_token= \
+        -Dserver.port={{ booking_port }} \
+        -jar {{ jar_dest_dir }}/booking-service.jar
+
+      SuccessExitStatus=143
+      Restart=always
+      RestartSec=15
+
+      [Install]
+      WantedBy=multi-user.target
+  become: yes
+  
+
+# ─────────────────────────────────────────
+# STEP 3 — START SERVICE
+# ─────────────────────────────────────────
+
+- name: Reload systemd and start booking-service
+  systemd:
+    name: booking-service
+    daemon_reload: yes
+    enabled: yes
+    state: started
+  become: yes
+
+# ─────────────────────────────────────────
+# STEP 4 — HEALTH CHECK
+# ─────────────────────────────────────────
+
+- name: Wait for booking-service to be ready
+  uri:
+    url: "http://{{ ansible_host }}:{{ booking_port }}/actuator/health"
+    method: GET
+    status_code: 200
+  register: health
+  retries: 10
+  delay: 15
+  until: health.status == 200
+  ignore_errors: yes
+  delegate_to: localhost
+
+- name: Booking service result
+  debug:
+    msg: "Booking Service: {{ 'RUNNING ✓' if health.status == 200 else 'FAILED ✗ → journalctl -u booking-service -f' }}"

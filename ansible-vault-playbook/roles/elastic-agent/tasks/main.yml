@@ -1,0 +1,141 @@
+# ─── Certs directory ─────────────────────────────────────
+
+- name: Create certs directory on agent VM
+  file:
+    path: /etc/elastic-agent/certs
+    state: directory
+    mode: '0755'
+
+- name: Check if Stack CA exists
+  stat:
+    path: /etc/elastic-agent/certs/stack_ca.crt
+  register: ca_crt_stat
+
+- name: Check if ES CA exists
+  stat:
+    path: /etc/elastic-agent/certs/elasticsearch_ca.crt
+  register: es_ca_crt_stat
+
+
+# ─── Get certs directly from ELK1 (NO FETCH, NO TMP) ─────
+
+- name: Read Stack CA from ELK1
+  slurp:
+    src: /etc/elasticsearch/certs/ca/ca.crt
+  register: stack_ca
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not ca_crt_stat.stat.exists
+
+- name: Copy Stack CA to agent VM
+  copy:
+    content: "{{ stack_ca.content | b64decode }}"
+    dest: /etc/elastic-agent/certs/stack_ca.crt
+    mode: '0644'
+  when: FORCE == 'Yes' or not ca_crt_stat.stat.exists
+
+
+- name: Read Elasticsearch CA from ELK1
+  slurp:
+    src: /etc/elasticsearch/certs/http_ca.crt
+  register: es_ca
+  delegate_to: vm-elk1
+  when: FORCE == 'Yes' or not es_ca_crt_stat.stat.exists
+
+- name: Copy Elasticsearch CA to agent VM
+  copy:
+    content: "{{ es_ca.content | b64decode }}"
+    dest: /etc/elastic-agent/certs/elasticsearch_ca.crt
+    mode: '0644'
+  when: FORCE == 'Yes' or not es_ca_crt_stat.stat.exists
+
+
+# ─── Install and start agent ─────────────────────────────
+
+- name: Install elastic-agent
+  ansible.builtin.apt:
+    name: "elastic-agent={{ es.version }}"
+    state: present
+    update_cache: yes
+
+- name: Enable and start elastic-agent
+  service:
+    name: elastic-agent
+    state: started
+    enabled: yes
+
+- name: Wait for elastic-agent socket
+  ansible.builtin.wait_for:
+    path: /var/lib/elastic-agent/elastic-agent.sock
+    state: present
+    timeout: 30
+
+
+# ─── Check current status ────────────────────────────────
+
+- name: Check elastic-agent status
+  command: elastic-agent status --output json
+  register: status_agent
+  ignore_errors: true
+  changed_when: false
+
+
+# ─── Get enrollment token ────────────────────────────────
+
+- name: Get enrollment token for policy {{ agent_policy }}
+  ansible.builtin.uri:
+    url: "{{ elastic_urls.kibana }}/api/fleet/enrollment_api_keys"
+    user: "{{ es.username }}"
+    password: "{{ es.password }}"
+    method: POST
+    body: '{"policy_id":"{{ agent_policy }}"}'
+    force_basic_auth: true
+    headers:
+      kbn-xsrf: "ansible"
+    status_code: 200
+    body_format: json
+  register: agent_token
+  when: >
+    FORCE == 'Yes' or
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2
+
+
+# ─── Enroll agent ───────────────────────────────────────
+
+- name: Enroll elastic-agent with Fleet Server (policy={{ agent_policy }}, tags={{ agent_tags }})
+  command: >
+    elastic-agent enroll
+    --url={{ elastic_urls.fleet_server }}
+    --enrollment-token={{ agent_token.json.item.api_key }}
+    --certificate-authorities=/etc/elastic-agent/certs/stack_ca.crt
+    --tag {{ agent_tags }}
+    --force
+  become: true
+  when: >
+    FORCE == 'Yes' or
+    status_agent.rc != 0 or
+    (
+      status_agent.stdout is defined and
+      (status_agent.stdout | from_json).FleetState != 2
+    )
+
+# ─── Restart after enrollment ───────────────────────────
+
+- name: Restart elastic-agent after enrollment
+  service:
+    name: elastic-agent
+    state: restarted
+    enabled: yes
+  when: >
+    FORCE == 'Yes' or
+    status_agent.rc != 0 or
+    (status_agent.stdout | from_json).FleetState != 2 or
+    (status_agent.stdout | from_json).state != 2
+
+
+# ─── Debug output ───────────────────────────────────────
+
+- name: Agent enrollment result
+  debug:
+    msg: "Elastic Agent on {{ inventory_hostname }} → policy: {{ agent_policy }}, tags: {{ agent_tags }}"

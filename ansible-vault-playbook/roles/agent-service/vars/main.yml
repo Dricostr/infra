@@ -1,0 +1,7 @@
+---
+# vars file for agent-service
+nexus_url: "http://172.189.57.141:8081"
+nexus_deploy_user: admin
+nexus_deploy_password: Azerty159753
+maven_group_id: "com.immobilier"
+agent_artifact_id: "agent-service"

@@ -1,0 +1,10 @@
+---
+# handlers file for roles/elasalert
+- name: reload systemd
+  systemd:
+    daemon_reload: true
+
+- name: restart elastalert
+  systemd:
+    name: elastalert
+    state: restarted

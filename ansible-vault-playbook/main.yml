@@ -1,0 +1,359 @@
+###############################################################
+# IMMOBILIER — Master Playbook
+#
+# Usage:
+#   Full run:
+#     ansible-playbook -i inventory.yml main.yml --ask-vault-pass
+#
+#   Tags available:
+#     --tags java          Install Java on VM2/3/4
+#     --tags database      PostgreSQL on VM1
+#     --tags vault         HashiCorp Vault on VM-Vault
+#     --tags deploy        Deploy microservice JARs
+#     --tags elk           Deploy ELK stack (ES + Kibana + Fleet + APM)
+#     --tags agents        Install Elastic Agent on all 1GB VMs
+#     --tags ilm           Apply ILM retention policies
+#
+#   Examples:
+#     ansible-playbook -i inventory.yml main.yml --ask-vault-pass --tags elk
+#     ansible-playbook -i inventory.yml main.yml --ask-vault-pass --tags agents
+#     ansible-playbook -i inventory.yml main.yml --ask-vault-pass --check
+###############################################################
+
+---
+
+# ════════════════════════════════════════════════════════════
+# MICROSERVICES INFRASTRUCTURE
+# ════════════════════════════════════════════════════════════
+
+# ─── PLAY 1 — Install Java on VM2, VM3, VM4 ─────────────────
+- name: Setup service VMs (Java + user)
+  hosts: services
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: java
+  roles:
+    - common
+
+# ─── PLAY 2 — PostgreSQL on VM1 ─────────────────────────────
+- name: Setup PostgreSQL on VM1
+  hosts: control
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: database
+  roles:
+    - postgres
+
+
+# the role vault-migrate has been deleted knowing it has fulfilled its purpose
+# so no reason to see to have it just keeping its track for now
+
+# ─── PLAY 3 — HashiCorp Vault on VM-Vault ───────────────────
+#- name: Migrate VM-Vault to Raft
+#  hosts: vm-vault
+#  become: yes
+#  vars_files:
+#    - vars/all.yml
+##    - vars/secrets.yml  
+ # tags: vault-migrate
+ ## roles:
+  #  - vault-migrate
+
+- name: Re-create all secrets and AppRoles on node1
+  hosts: vm-vault
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: vault
+  roles:
+    - vault
+
+   
+
+
+#- name: Configure HashiCorp Vault on VM-Vault
+##  hosts: vault_hosts
+ ## become: yes
+  #vars_files:
+   # - vars/all.yml
+    #- vars/secrets.yml
+ # tags: vault
+ # gather_facts: yes
+ # roles:
+ #   - vault
+- name: Install Vault on standby nodes
+  hosts:
+    - vm-control
+    - vm-elk2
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: vault-other-nodes  
+  roles:
+    - vault-node
+
+- name: Install HAProxy on VM-Control
+  hosts: vm-control
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: haproxy
+  roles:
+    - haproxy-vault
+
+
+
+#this is me trying to merge the two roles into one single role
+
+- name: Setup Vault leader
+  hosts: vm-vault
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: vault-cluster
+  roles: 
+    - vault-cluster
+    
+- name: Setup Vault standby nodes
+  hosts: 
+     - vm-control
+     - vm-elk2
+  vars_files:
+    - vars/all.yml
+    - vars/elk.yml
+    - vars/secrets.yml
+  tags: vault-cluster
+  roles:
+    - vault-cluster
+    
+    
+    
+    
+    
+# ─── PLAY 4 — Deploy Property Service to VM2 ────────────────
+#- name: Deploy Property Service
+#  hosts: property
+#  become: yes
+#  vars_files:
+#    - vars/all.yml
+#    - vars/secrets.yml
+#  tags: deploy
+ # roles:
+ #   - property-service
+
+# ─── PLAY 5 — Deploy Booking Service to VM3 ─────────────────
+- name: Deploy Booking Service
+  hosts: booking
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: deploy
+  roles:
+    - booking-service
+
+# ─── PLAY 6 — Deploy Agent Service to VM4 ───────────────────
+- name: Deploy Agent Service
+  hosts: agent_svc
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+  tags: deploy
+  roles:
+    - agent-service
+
+# ════════════════════════════════════════════════════════════
+# ELK MONITORING STACK
+# ════════════════════════════════════════════════════════════
+
+# ─── PLAY 7 — Gather facts from ELK2 before ELK1 config ─────
+# Needed so ELK1 kibana.yml can reference ELK2's IP
+- name: Gather facts from VM-ELK2
+  hosts: apm_fleet
+  vars_files:
+    - vars/elk.yml
+    - vars/all.yml
+    - vars/secrets.yml
+  gather_facts: yes
+  tags: elk
+
+# ─── PLAY 8 — Elasticsearch + Kibana + Nginx on VM-ELK1 ─────
+- name: Deploy Elasticsearch, Kibana and Nginx on VM-ELK1
+  hosts: elasticsearch_kibana
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  tags: elk
+  roles:
+    - role: packages
+    - role: elasticsearch
+      when: COMPONENT == "elasticsearch" or COMPONENT == "all"
+    - role: kibana
+      when: COMPONENT == "kibana" or COMPONENT == "all"
+    #- role: nginx
+    #  when: COMPONENT == "nginx" or COMPONENT == "all"
+  post_tasks:
+    - name: Elasticsearch access info
+      debug:
+        msg:
+          - "Elasticsearch : {{ elastic_urls.elasticsearch }}"
+          - "Kibana        : {{ elastic_urls.kibana }}"
+          - "Login         : elastic / {{ es.password }}"
+
+# ─── PLAY 9 — Fleet Server + APM Server on VM-ELK2 ──────────
+- name: Deploy Fleet Server and APM Server on VM-ELK2
+  hosts: apm_fleet
+  become: yes
+  vars_files:
+    - valrs/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  tags:
+     - elk
+     - fleet
+  roles:
+    - role: packages
+      when: COMPONENT == "fleet-server" or COMPONENT == "apm-server" or COMPONENT == "all"
+    - role: fleet-server
+      when: COMPONENT == "fleet-server" or COMPONENT == "all"
+    - role: apm-server
+      when: COMPONENT == "apm-server" or COMPONENT == "all"
+  post_tasks:
+    - name: Fleet and APM access info
+      debug:
+        msg:
+          - "Fleet Server : https://{{ ansible_default_ipv4.address }}:8220"
+          - "APM Server   : http://{{ ansible_default_ipv4.address }}:8200"
+
+# ─── PLAY 10 — ILM Policies on VM-ELK1 ─────────────────────
+- name: Apply ILM retention policies on Elasticsearch
+  hosts: elasticsearch_kibana
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  tags: ilm
+  roles:
+    - role: ilm-elastic
+      when: COMPONENT == "ilm_elastic" or COMPONENT == "all"
+  post_tasks:
+    - name: ILM status
+      debug:
+        msg: "ILM policies applied to Elasticsearch successfully."
+
+# ════════════════════════════════════════════════════════════
+# ELASTIC AGENTS — Install on all 1GB VMs
+# ════════════════════════════════════════════════════════════
+
+# ─── PLAY 11 — Elastic Agent on VM1 (PostgreSQL) ────────────
+- name: Install Elastic Agent on VM1 (control + postgres)
+  hosts: control
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  vars:
+    agent_policy: postgres-agent-policy
+    agent_tags: "immobilier,postgres,control"
+  tags: agents
+  roles:
+    - role: packages
+    - role: elastic-agent
+
+# ─── PLAY 12 — Elastic Agent on VM-Vault ────────────────────
+- name: Install Elastic Agent on VM-Vault
+  hosts: vault_hosts
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  vars:
+    agent_policy: default-agent-policy
+    agent_tags: "immobilier,vault,security"
+  tags: agents
+  roles:
+    - role: packages
+    - role: elastic-agent
+
+# ─── PLAY 13 — Elastic Agent on microservice VMs ────────────
+- name: Install Elastic Agent on microservice VMs
+  hosts: services
+  become: yes
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  tags: agents
+  roles:
+    - role: packages
+    - role: elastic-agent
+  # agent_policy and agent_tags come from inventory group vars
+
+- name: Deploy Heartbeat on control node
+  hosts: control
+  become: true
+  vars_files:
+   - vars/all.yml
+   - vars/secrets.yml
+   - vars/elk.yml
+  tags: heartbeat
+  roles:
+    - heartbeat
+
+- name: Deploy ElastAlert on Elastic node
+  hosts: vm-elk1 
+  become: true 
+  vars_files:
+   - vars/all.yml
+   - vars/secrets.yml
+   - vars/elk.yml
+  tags: elastalert
+  roles:
+    - elastalert
+# ════════════════════════════════════════════════════════════
+# FINAL SUMMARY
+# ════════════════════════════════════════════════════════════
+
+- name: Full Deployment Summary
+  hosts: control
+  connection: local
+  vars_files:
+    - vars/all.yml
+    - vars/secrets.yml
+    - vars/elk.yml
+  tags: always
+  tasks:
+    - name: Print full summary
+      debug:
+        msg:
+          - "╔══════════════════════════════════════════════════╗"
+          - "║     IMMOBILIER — DEPLOYMENT SUMMARY              ║"
+          - "╠══════════════════════════════════════════════════╣"
+          - "║  MICROSERVICES                                    ║"
+          - "║  Property  : VM2:8081/api/properties             ║"
+          - "║  Booking   : VM3:8082/api/bookings               ║"
+          - "║  Agent Svc : VM4:8083/api/agents                 ║"
+          - "╠══════════════════════════════════════════════════╣"
+          - "║  SECURITY                                         ║"
+          - "║  Vault     : VM-Vault:8200                       ║"
+          - "║  Database  : VM1:5432                            ║"
+          - "╠══════════════════════════════════════════════════╣"
+          - "║  MONITORING                                       ║"
+          - "║  Kibana    : http://ELK1:5601 (via nginx :80)    ║"
+          - "║  Fleet     : https://ELK2:8220                   ║"
+          - "║  APM       : http://ELK2:8200                    ║"
+          - "╚══════════════════════════════════════════════════╝"
